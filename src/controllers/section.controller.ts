@@ -593,6 +593,19 @@ export const createSectionItem = async (req: Request, res: Response) => {
         features: featArr,
         totalSlots: calculatedSlots,
         bookedSlots: 0,
+        minGuests: 1,
+        maxGuests: Number(req.body.maxGuests) || calculatedSlots || 1000,
+        pricePerPlate: req.body.pricePerPlate ? parseFloat(req.body.pricePerPlate) : (req.body.pricePerPlateVeg ? parseFloat(req.body.pricePerPlateVeg) : null),
+        pricePerPlateVeg: req.body.pricePerPlateVeg ? parseFloat(req.body.pricePerPlateVeg) : (req.body.pricePerPlate ? parseFloat(req.body.pricePerPlate) : null),
+        pricePerPlateNonVeg: req.body.pricePerPlateNonVeg ? parseFloat(req.body.pricePerPlateNonVeg) : null,
+        baseHallPrice: req.body.baseHallPrice !== undefined ? parseFloat(req.body.baseHallPrice) : 0,
+        supportedCelebrations: Array.isArray(req.body.supportedCelebrations) ? req.body.supportedCelebrations : [],
+        celebrationPricing: req.body.celebrationPricing || null,
+        amenitiesPolicy: req.body.amenitiesPolicy || null,
+        addOnServices: req.body.addOnServices || null,
+        customServices: req.body.customServices || null,
+        packages: req.body.packages || null,
+        partnerId: req.body.partnerId || (req.user?.role === 'PARTNER' ? req.user.id : null),
         rating: 4.9,
         reviews: 0,
         image: image?.trim() || '',
@@ -653,6 +666,17 @@ export const updateSectionItem = async (req: Request, res: Response) => {
     if (isActive !== undefined) updateData.isActive = Boolean(isActive);
     if (sectionId !== undefined) updateData.sectionId = sectionId || null;
     if (categoryId !== undefined) updateData.categoryId = categoryId || null;
+    if (req.body.maxGuests !== undefined) updateData.maxGuests = Number(req.body.maxGuests);
+    if (req.body.pricePerPlateVeg !== undefined) updateData.pricePerPlateVeg = req.body.pricePerPlateVeg ? parseFloat(req.body.pricePerPlateVeg) : null;
+    if (req.body.pricePerPlateNonVeg !== undefined) updateData.pricePerPlateNonVeg = req.body.pricePerPlateNonVeg ? parseFloat(req.body.pricePerPlateNonVeg) : null;
+    if (req.body.pricePerPlate !== undefined) updateData.pricePerPlate = req.body.pricePerPlate ? parseFloat(req.body.pricePerPlate) : null;
+    if (req.body.baseHallPrice !== undefined) updateData.baseHallPrice = parseFloat(req.body.baseHallPrice) || 0;
+    if (req.body.supportedCelebrations !== undefined) updateData.supportedCelebrations = Array.isArray(req.body.supportedCelebrations) ? req.body.supportedCelebrations : [];
+    if (req.body.celebrationPricing !== undefined) updateData.celebrationPricing = req.body.celebrationPricing;
+    if (req.body.amenitiesPolicy !== undefined) updateData.amenitiesPolicy = req.body.amenitiesPolicy;
+    if (req.body.addOnServices !== undefined) updateData.addOnServices = req.body.addOnServices;
+    if (req.body.customServices !== undefined) updateData.customServices = req.body.customServices;
+    if (req.body.packages !== undefined) updateData.packages = req.body.packages;
 
     if (features !== undefined) {
       updateData.features = Array.isArray(features) ? features : String(features).split(',').map(s => s.trim()).filter(Boolean);
@@ -884,6 +908,8 @@ export const bookSectionItem = async (req: Request, res: Response) => {
           platesCount: numPlates,
           vegPlatesCount: Number(req.body.vegPlatesCount || 0),
           nonVegPlatesCount: Number(req.body.nonVegPlatesCount || 0),
+          menuType: req.body.menuType ? String(req.body.menuType).trim() : 'VEG',
+          selectedAddOns: req.body.selectedAddOns || null,
           celebrationType: req.body.celebrationType ? String(req.body.celebrationType).trim() : null,
           checkInOtp,
           completionOtp,
@@ -1146,6 +1172,8 @@ export const bookSectionItem = async (req: Request, res: Response) => {
         platesCount: numPlates,
         vegPlatesCount: Number(req.body.vegPlatesCount || 0),
         nonVegPlatesCount: Number(req.body.nonVegPlatesCount || 0),
+        menuType: req.body.menuType ? String(req.body.menuType).trim() : 'VEG',
+        selectedAddOns: req.body.selectedAddOns || null,
         celebrationType: req.body.celebrationType ? String(req.body.celebrationType).trim() : null,
         checkInOtp,
         completionOtp,

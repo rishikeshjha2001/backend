@@ -5,7 +5,7 @@ const prisma = new PrismaClient();
 
 export const createBooking = async (req: Request, res: Response) => {
   try {
-    const { venueId, partnerId, date, totalAmount, referralCode, guestsCount, guestCount, platesCount, quantity } = req.body;
+    const { venueId, partnerId, date, totalAmount, referralCode, guestsCount, guestCount, platesCount, quantity, menuType, selectedAddOns } = req.body;
 
     // Validation
     if (!venueId || !date) {
@@ -166,6 +166,8 @@ export const createBooking = async (req: Request, res: Response) => {
         platesCount: Number(platesCount || 0),
         vegPlatesCount: Number(req.body.vegPlatesCount || 0),
         nonVegPlatesCount: Number(req.body.nonVegPlatesCount || 0),
+        menuType: menuType ? String(menuType).trim() : 'VEG',
+        selectedAddOns: selectedAddOns || null,
         celebrationType: req.body.celebrationType ? String(req.body.celebrationType).trim() : null,
         checkInOtp,
         completionOtp,
@@ -465,5 +467,218 @@ export const updateBookingStatus = async (req: Request, res: Response) => {
     res.status(200).json({ success: true, data: updated });
   } catch (error: any) {
     res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * POST /api/v1/bookings/verify-completion-otp or POST /api/v1/bookings/:id/verify-completion-otp
+ * Verifies customer Completion OTP when the celebration concludes, marks booking COMPLETED,
+ * unlocks partner payout and credits partner wallet / creates financial ledger entry.
+ */
+export const verifyCompletionOtp = async (req: Request, res: Response) => {
+  try {
+    const bookingId = String(req.params.id || req.body.bookingId || req.body.id || '').trim();
+    const otp = String(req.body.completionOtp || req.body.otp || '').trim();
+
+    if (!bookingId || !otp) {
+      return res.status(400).json({ success: false, error: 'Booking ID and 4-digit Completion OTP are required' });
+    }
+
+    const partnerUserId = req.user!.id;
+    const userRole = req.user!.role;
+
+    // 1. Try finding in standard Booking
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: { venue: true, partner: true, user: true },
+    });
+
+    if (booking) {
+      const isAuthorized =
+        userRole === 'SUPER_ADMIN' ||
+        userRole === 'ADMIN' ||
+        booking.partnerId === partnerUserId ||
+        (booking.venue && (booking.venue as any).partnerId === partnerUserId);
+
+      if (!isAuthorized) {
+        return res.status(403).json({
+          success: false,
+          error: 'Unauthorized: Only the assigned celebration partner or admin can verify completion for this event.',
+        });
+      }
+
+      if (booking.isCompleted || booking.status === 'COMPLETED') {
+        return res.status(400).json({
+          success: false,
+          error: 'This celebration has already been verified and marked as completed.',
+        });
+      }
+
+      if (booking.completionOtp !== otp) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid Completion OTP. Please ask the customer to provide the 4-digit OTP shown in their app.',
+        });
+      }
+
+      const updatedBooking = await prisma.booking.update({
+        where: { id: bookingId },
+        data: {
+          status: 'COMPLETED',
+          checkInStatus: 'COMPLETED',
+          isCompleted: true,
+          completedAt: new Date(),
+        },
+      });
+
+      // Calculate Partner Payout: totalAmount minus 5% platform fee
+      const payoutAmount = Math.max(1, Math.round(booking.totalAmount * 0.95));
+
+      // Financial Ledger record
+      await prisma.financialLedger.create({
+        data: {
+          type: 'CREDIT',
+          entityId: booking.id,
+          entityType: 'BOOKING',
+          amount: payoutAmount,
+          description: `Celebration completed payout for Ticket ${booking.ticketId || booking.id}`,
+        },
+      }).catch(() => {});
+
+      // Unlock payout in Partner wallet & create pending payout record
+      if (booking.partnerId) {
+        await prisma.partner.update({
+          where: { id: booking.partnerId },
+          data: { walletBalance: { increment: payoutAmount } },
+        }).catch(() => {});
+
+        await prisma.payout.create({
+          data: {
+            partnerId: booking.partnerId,
+            amount: payoutAmount,
+            status: 'PENDING',
+            referenceId: booking.id,
+          },
+        }).catch(() => {});
+      }
+
+      // Booking Event
+      await prisma.bookingEvent.create({
+        data: {
+          bookingId: booking.id,
+          eventType: 'COMPLETED',
+          description: `Celebration verified with Completion OTP. Partner payout ₹${payoutAmount} unlocked.`,
+        },
+      }).catch(() => {});
+
+      // Notify customer
+      if (booking.userId) {
+        prisma.notification.create({
+          data: {
+            title: '🎉 Celebration Successfully Completed!',
+            message: `Your celebration at ${booking.venue?.name || 'the venue'} has concluded satisfactorily. Thank you for choosing HappyLokam!`,
+            targetRole: 'USER',
+            type: 'BOOKING',
+          },
+        }).then(async (notif: any) => {
+          await prisma.userNotification.create({
+            data: { userId: booking.userId, notificationId: notif.id, isRead: false },
+          }).catch(() => {});
+        }).catch(() => {});
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: 'Celebration verified successfully! Status marked as COMPLETED and payout unlocked.',
+        data: updatedBooking,
+        payoutAmount,
+      });
+    }
+
+    // 2. Try finding in CustomSectionBooking
+    const customBooking = await (prisma as any).customSectionBooking.findUnique({
+      where: { id: bookingId },
+      include: { item: true },
+    });
+
+    if (customBooking) {
+      const isAuthorized =
+        userRole === 'SUPER_ADMIN' ||
+        userRole === 'ADMIN' ||
+        customBooking.partnerId === partnerUserId ||
+        customBooking.item?.partnerId === partnerUserId;
+
+      if (!isAuthorized) {
+        return res.status(403).json({
+          success: false,
+          error: 'Unauthorized: Only the assigned celebration partner or admin can verify completion.',
+        });
+      }
+
+      if (customBooking.isCompleted || customBooking.status === 'COMPLETED') {
+        return res.status(400).json({
+          success: false,
+          error: 'This celebration booking has already been verified and marked as completed.',
+        });
+      }
+
+      if (customBooking.completionOtp !== otp) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid Completion OTP. Please ask the customer to provide the 4-digit OTP shown in their app.',
+        });
+      }
+
+      const updatedCustom = await (prisma as any).customSectionBooking.update({
+        where: { id: bookingId },
+        data: {
+          status: 'COMPLETED',
+          checkInStatus: 'COMPLETED',
+          isCompleted: true,
+          completedAt: new Date(),
+        },
+      });
+
+      const payoutAmount = Math.max(1, Math.round(customBooking.totalAmount * 0.95));
+      const targetPartnerId = customBooking.partnerId || customBooking.item?.partnerId;
+
+      if (targetPartnerId) {
+        await prisma.financialLedger.create({
+          data: {
+            type: 'CREDIT',
+            entityId: customBooking.id,
+            entityType: 'BOOKING',
+            amount: payoutAmount,
+            description: `Celebration completed payout for Ticket ${customBooking.ticketCode || customBooking.id}`,
+          },
+        }).catch(() => {});
+
+        await prisma.partner.update({
+          where: { id: targetPartnerId },
+          data: { walletBalance: { increment: payoutAmount } },
+        }).catch(() => {});
+
+        await prisma.payout.create({
+          data: {
+            partnerId: targetPartnerId,
+            amount: payoutAmount,
+            status: 'PENDING',
+            referenceId: customBooking.id,
+          },
+        }).catch(() => {});
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: 'Celebration verified successfully! Status marked as COMPLETED and payout unlocked.',
+        data: updatedCustom,
+        payoutAmount,
+      });
+    }
+
+    return res.status(404).json({ success: false, error: 'Booking not found' });
+  } catch (error: any) {
+    console.error('verifyCompletionOtp error:', error);
+    return res.status(500).json({ success: false, error: error.message });
   }
 };

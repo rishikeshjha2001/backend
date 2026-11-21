@@ -146,14 +146,16 @@ model PartnerService {
   pricing        Float
   pricingUnit    String    @default("PER_EVENT") // PER_EVENT, PER_HOUR, PER_PLATE, PER_DAY
   capacity       Int?      // Max guests / capacity
-  minGuests      Int       @default(50)
-  maxGuests      Int       @default(500)
+  minGuests      Int       @default(1)
+  maxGuests      Int       @default(1000)
   blackoutDates  String[]  @default([])
   slotTimes      String[]  @default([])
   advanceNoticeHours Int   @default(24)
   autoAccept     Boolean   @default(true)
   pricePerPlate  Float?
-  baseHallPrice  Float?
+  pricePerPlateVeg Float?
+  pricePerPlateNonVeg Float?
+  baseHallPrice  Float?    @default(0)
   pricePerGuest  Float?
   cancellationPolicy String @default("FLEXIBLE") // FLEXIBLE, MODERATE, STRICT
   images         String[]
@@ -168,6 +170,7 @@ model PartnerService {
   celebrationPricing    Json?
   amenitiesPolicy       Json?
   addOnServices         Json?
+  customServices        Json?
   packages              Json?
   availability   String    @default("AVAILABLE") // AVAILABLE, BOOKED, UNAVAILABLE
   status         String    @default("PENDING_REVIEW") // PENDING_REVIEW, APPROVED, REJECTED, SUSPENDED
@@ -265,14 +268,18 @@ model Booking {
   // Attendance & Scheduling details
   bookingTime      String?
   bookingDays      Int       @default(1)
-  guestCount       Int       @default(0)
+  guestCount       Int       @default(1)
   platesCount      Int       @default(0)
   vegPlatesCount   Int       @default(0)
   nonVegPlatesCount Int      @default(0)
+  menuType         String?   @default("VEG") // VEG or NON_VEG
+  selectedAddOns   Json?
   celebrationType  String?
   checkInOtp       String?   // 4-digit check-in OTP
   completionOtp    String?   // 4-digit completion OTP
   checkInStatus    String    @default("PENDING") // PENDING, CHECKED_IN, COMPLETED
+  isCompleted      Boolean   @default(false)
+  completedAt      DateTime?
   checkedInAt      DateTime?
   lockedUntil      DateTime? // Concurrency slot lock
 
@@ -393,10 +400,16 @@ model Venue {
   mapUrl      String?
   latitude    Float?
   longitude   Float?
+  maxGuests   Int       @default(1000)
+  pricePerPlate Float?
+  pricePerPlateVeg Float?
+  pricePerPlateNonVeg Float?
+  baseHallPrice Float?  @default(0)
   supportedCelebrations String[] @default([])
   celebrationPricing    Json?
   amenitiesPolicy       Json?
   addOnServices         Json?
+  customServices        Json?
   packages              Json?
   status      String   @default("Active")
   createdAt   DateTime @default(now())
@@ -689,11 +702,13 @@ model CustomSectionItem {
   availableTimes String[]               @default([])
   totalSlots     Int                    @default(100)
   bookedSlots    Int                    @default(0)
-  minGuests      Int                    @default(50)
+  minGuests      Int                    @default(1)
   maxGuests      Int                    @default(1000)
   blackoutDates  String[]               @default([])
   pricePerPlate  Float?
-  baseHallPrice  Float?
+  pricePerPlateVeg Float?
+  pricePerPlateNonVeg Float?
+  baseHallPrice  Float?                 @default(0)
   pricePerGuest  Float?
   mapUrl         String?
   latitude       Float?
@@ -702,6 +717,7 @@ model CustomSectionItem {
   celebrationPricing    Json?
   amenitiesPolicy       Json?
   addOnServices         Json?
+  customServices        Json?
   packages              Json?
   partnerId      String?
   rating         Float                  @default(4.9)
@@ -729,15 +745,19 @@ model CustomSectionBooking {
   bookingTime   String?            // Selected time slot
   quantity      Int                @default(1)
   bookingDays   Int                @default(1)
-  guestCount    Int                @default(0)
+  guestCount    Int                @default(1)
   platesCount   Int                @default(0)
   vegPlatesCount Int               @default(0)
   nonVegPlatesCount Int            @default(0)
+  menuType      String?            @default("VEG") // VEG or NON_VEG
+  selectedAddOns Json?
   celebrationType String?
   partnerId     String?
   checkInOtp    String?            // 4-digit check-in OTP
   completionOtp String?            // 4-digit completion OTP
   checkInStatus String             @default("PENDING") // PENDING, CHECKED_IN, COMPLETED
+  isCompleted   Boolean            @default(false)
+  completedAt   DateTime?
   checkedInAt   DateTime?
   lockedUntil   DateTime?          // Concurrency slot lock
   itemType      String             @default("BOOKING")
