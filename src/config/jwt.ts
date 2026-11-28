@@ -1,4 +1,7 @@
+import dotenv from 'dotenv';
 import crypto from 'crypto';
+
+dotenv.config();
 
 let cachedSecret: string | null = null;
 

@@ -13,6 +13,7 @@ import {
   getPartnerReferrals,
   validateReferralCode,
   getPartnerServices,
+  getPartnerServiceById,
   addPartnerService,
   updatePartnerService,
   deletePartnerService,
@@ -20,6 +21,7 @@ import {
   getPartnerBookingDetail,
   updateBookingStatus,
   getPartnerDashboard,
+  getPartnerPayouts,
   getPartnerNotifications,
   markNotificationRead,
   adminListPartners,
@@ -36,6 +38,8 @@ import {
   resetPartnerData,
   adminPurgeAllPartnerData,
 } from '../controllers/partner.controller';
+import { verifyCompletionOtp } from '../controllers/bookings.controller';
+import { registerDeviceToken } from '../controllers/user.controller';
 
 const router = Router();
 
@@ -73,6 +77,7 @@ router.get('/me', requirePartner, getPartnerProfile);
 router.put('/update-profile', requirePartner, updatePartnerProfile);
 router.post('/change-password', requirePartner, changePartnerPassword);
 router.put('/change-password', requirePartner, changePartnerPassword);
+router.post('/device-token', requirePartner, registerDeviceToken);
 router.post('/logout', requirePartner, logoutPartner);
 
 // Partner ₹99 Server Charge & Cloud Activation
@@ -82,17 +87,22 @@ router.post('/verify-server-charge', requirePartner, verifyServerCharge);
 // Referral System
 router.get('/referrals', requirePartner, getPartnerReferrals);
 
-// Dashboard
+// Dashboard & Payouts
 router.get('/dashboard', requirePartner, getPartnerDashboard);
+router.get('/payouts', requirePartner, getPartnerPayouts);
+router.get('/wallet', requirePartner, getPartnerPayouts);
 
 // Services CRUD
 router.get('/services', requirePartner, getPartnerServices);
+router.get('/services/:id', requirePartner, getPartnerServiceById);
 router.post('/services', requirePartner, addPartnerService);
 router.put('/services/:id', requirePartner, updatePartnerService);
 router.delete('/services/:id', requirePartner, deletePartnerService);
 
 // Bookings
 router.get('/bookings', requirePartner, getPartnerBookings);
+router.post('/bookings/verify-completion-otp', requirePartner, verifyCompletionOtp);
+router.post('/bookings/:id/verify-completion-otp', requirePartner, verifyCompletionOtp);
 router.get('/bookings/:id', requirePartner, getPartnerBookingDetail);
 router.put('/bookings/:id/status', requirePartner, updateBookingStatus);
 

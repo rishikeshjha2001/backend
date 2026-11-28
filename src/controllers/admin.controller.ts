@@ -32,9 +32,18 @@ export const getDashboardKPIs = async (req: Request, res: Response) => {
       prisma.partner.count({ where: createdAtFilter }),
       prisma.partner.count({ where: { OR: [{ status: 'PENDING' }, { isVerified: false }], ...createdAtFilter } }),
       prisma.venue.count({ where: createdAtFilter }),
-      prisma.booking.count({ where: createdAtFilter }),
+      prisma.booking.count({ where: { status: { in: ['CONFIRMED', 'COMPLETED', 'SUCCESS'] }, ...createdAtFilter } }),
       prisma.eventBooking.count({ where: createdAtFilter }),
-      prisma.booking.aggregate({ _sum: { totalAmount: true }, where: createdAtFilter }),
+      prisma.booking.aggregate({
+        _sum: { totalAmount: true },
+        where: {
+          OR: [
+            { status: { in: ['CONFIRMED', 'COMPLETED', 'SUCCESS'] } },
+            { paymentStatus: 'PAID' }
+          ],
+          ...createdAtFilter
+        }
+      }),
       prisma.eventBooking.aggregate({ _sum: { totalAmount: true }, where: createdAtFilter }),
       prisma.booking.findMany({
         take: 10,
@@ -59,6 +68,7 @@ export const getDashboardKPIs = async (req: Request, res: Response) => {
         SELECT month, COALESCE(SUM(revenue), 0)::float as revenue, COALESCE(SUM(count), 0)::int as count FROM (
           SELECT TO_CHAR("createdAt", 'YYYY-MM') as month, SUM("totalAmount") as revenue, COUNT(*)::int as count
           FROM "Booking"
+          WHERE "status" IN ('CONFIRMED', 'COMPLETED', 'SUCCESS') OR "paymentStatus" = 'PAID'
           GROUP BY TO_CHAR("createdAt", 'YYYY-MM')
           UNION ALL
           SELECT TO_CHAR("createdAt", 'YYYY-MM') as month, SUM("totalAmount") as revenue, COUNT(*)::int as count
@@ -627,6 +637,15 @@ export const getAllBookings = async (req: Request, res: Response) => {
       location: b.venue?.city || 'Patna',
       eventDate: (b.date || b.createdAt ? new Date(b.date || b.createdAt) : new Date()).toISOString(),
       ticketsCount: 1,
+      guestCount: (b as any).guestCount || 0,
+      bookingDays: (b as any).bookingDays || 1,
+      platesCount: (b as any).platesCount || 0,
+      vegPlatesCount: (b as any).vegPlatesCount || 0,
+      nonVegPlatesCount: (b as any).nonVegPlatesCount || 0,
+      selectedAddOns: (b as any).selectedAddOns || [],
+      celebrationType: (b as any).celebrationType || null,
+      checkInOtp: b.checkInOtp || null,
+      completionOtp: (b as any).completionOtp || null,
       amount: b.totalAmount,
       totalAmount: b.totalAmount,
       paymentId: b.razorpayPaymentId || 'N/A',
@@ -678,6 +697,15 @@ export const getAllBookings = async (req: Request, res: Response) => {
       location: sb.item?.location || 'India',
       eventDate: sb.bookingDate || (sb.createdAt ? new Date(sb.createdAt).toISOString() : new Date().toISOString()),
       ticketsCount: sb.quantity || 1,
+      guestCount: sb.guestCount || 0,
+      bookingDays: sb.bookingDays || 1,
+      platesCount: sb.platesCount || 0,
+      vegPlatesCount: sb.vegPlatesCount || 0,
+      nonVegPlatesCount: sb.nonVegPlatesCount || 0,
+      selectedAddOns: sb.selectedAddOns || [],
+      celebrationType: sb.celebrationType || null,
+      checkInOtp: sb.checkInOtp || null,
+      completionOtp: sb.completionOtp || null,
       amount: sb.totalAmount || 0,
       totalAmount: sb.totalAmount || 0,
       paymentId: sb.paymentStatus || 'PAID',
@@ -710,10 +738,12 @@ export const getAllBookings = async (req: Request, res: Response) => {
       );
     }
 
-    // Calculate summary statistics
-    const totalRevenue = combined.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
-    const confirmedCount = combined.filter((b) => b.status === 'CONFIRMED' || b.status === 'SUCCESS').length;
+    // Calculate summary statistics - ONLY SUCCESSFUL PAYMENTS COUNT IN REVENUE!
+    const confirmedCount = combined.filter((b) => b.status === 'CONFIRMED' || b.status === 'SUCCESS' || b.status === 'COMPLETED').length;
     const pendingCount = combined.filter((b) => b.status === 'PENDING').length;
+    const totalRevenue = combined
+      .filter((b) => b.status === 'CONFIRMED' || b.status === 'SUCCESS' || b.status === 'COMPLETED' || b.paymentId === 'PAID')
+      .reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
 
     res.status(200).json({
       success: true,

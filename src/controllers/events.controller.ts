@@ -1,9 +1,9 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
+import prisma from '../lib/prisma';
 import crypto from 'crypto';
 import { broadcastToUsers } from './notification.controller';
-
-const prisma = new PrismaClient();
+import { calculatePayableBreakdown } from '../services/pricing.service';
+import { sendSafeError } from '../utils/prismaErrors';
 
 // ==========================================
 // EVENTS CRUD (Admin)
@@ -285,30 +285,23 @@ export const bookEvent = async (req: Request, res: Response) => {
       userId = guestUser.id;
     }
 
-    if (!eventId || !ticketsCount || ticketsCount < 1) {
-      return res.status(400).json({ success: false, error: 'eventId and ticketsCount are required.' });
+    if (!eventId || !ticketsCount || !Number.isInteger(Number(ticketsCount)) || Number(ticketsCount) < 1) {
+      return res.status(400).json({ success: false, error: 'eventId and integer ticketsCount (>= 1) are required.' });
     }
-
+    const cleanTicketsCount = Number(ticketsCount);
 
     const event = await prisma.upcomingEvent.findUnique({ where: { id: eventId } });
     if (!event) return res.status(404).json({ success: false, error: 'Event not found.' });
-
-    const ticketsLeft = event.totalTickets - event.ticketsSold;
-    if (ticketsLeft < ticketsCount) {
-      return res.status(400).json({ success: false, error: `Only ${ticketsLeft} tickets remaining.` });
-    }
 
     // Resolve ticket tier price
     const tiers = computeDefaultTicketTiers(event.price || 0, event.ticketTiers);
     const selectedTierKey = String(tierType || 'single').toLowerCase().trim();
     const tierUnitPrice = (tiers as any)[selectedTierKey] ?? tiers.single;
 
-    const basePrice = tierUnitPrice * ticketsCount;
-    const platformFee = Number((basePrice * 0.02).toFixed(2));
-    const feeGst = Number((platformFee * 0.18).toFixed(2));
+    const basePrice = tierUnitPrice * cleanTicketsCount;
     const eventGst = basePrice > 500 ? Number((basePrice * 0.18).toFixed(2)) : 0;
 
-    // Referral Discount & Coin Rewards Logic
+    // Referral Discount
     let discountAmount = 0;
     let validatedReferralCode: string | null = null;
     let referrerPartner: any = null;
@@ -317,17 +310,18 @@ export const bookEvent = async (req: Request, res: Response) => {
       const cleanCode = referralCodeUsed.trim().toUpperCase();
       referrerPartner = await prisma.partner.findFirst({
         where: { OR: [{ referralCode: cleanCode }, { hlpId: cleanCode }] },
-        select: { id: true, businessName: true, name: true, walletBalance: true }
+        select: { id: true, businessName: true, name: true, walletBalance: true },
       });
 
-      const referrerUser = !referrerPartner ? await prisma.user.findFirst({
-        where: { referralCode: cleanCode },
-        select: { id: true, name: true }
-      }) : null;
+      const referrerUser = !referrerPartner
+        ? await prisma.user.findFirst({
+            where: { referralCode: cleanCode },
+            select: { id: true, name: true },
+          })
+        : null;
 
       if (referrerPartner || referrerUser || cleanCode.startsWith('LOKAM')) {
         validatedReferralCode = cleanCode;
-        // Instant pass discount of ₹100 (capped at 50% of base price)
         discountAmount = Math.min(100, Math.round(basePrice * 0.5));
       }
     }
@@ -341,8 +335,9 @@ export const bookEvent = async (req: Request, res: Response) => {
       const offer = await prisma.offer.findUnique({ where: { code: cleanCoupon } });
       if (offer && (offer.status === 'Active' || (offer as any).isActive)) {
         const now = new Date();
-        const isValidDate = (!offer.validFrom || new Date(offer.validFrom) <= now) &&
-                            (!offer.validTo || new Date(offer.validTo) >= now);
+        const isValidDate =
+          (!offer.validFrom || new Date(offer.validFrom) <= now) &&
+          (!offer.validTo || new Date(offer.validTo) >= now);
         if (isValidDate) {
           appliedCouponCode = cleanCoupon;
           couponDiscountAmount = Math.round((basePrice * offer.discountPercent) / 100);
@@ -350,108 +345,138 @@ export const bookEvent = async (req: Request, res: Response) => {
       }
     }
 
-    // Celebration Wallet Balance Deduction (System generated discount)
-    let actualWalletDeduction = 0;
-    const requestedWalletDeduct = Number(req.body.walletDeducted || req.body.walletDiscount || 0);
-    if (requestedWalletDeduct > 0 && userId) {
-      const userRec = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { walletBalance: true }
-      });
-      if (userRec && userRec.walletBalance > 0) {
-        const remainingBase = Math.max(0, basePrice - discountAmount - couponDiscountAmount);
-        actualWalletDeduction = Math.min(requestedWalletDeduct, userRec.walletBalance, remainingBase);
-      }
-    }
+    const requestedWalletDeduct = req.body.useWallet
+      ? Number.MAX_SAFE_INTEGER
+      : Math.max(0, Number(req.body.walletDeducted || req.body.walletDiscount || 0));
 
-    const totalAmount = Math.max(1, Math.round(basePrice + platformFee + feeGst + eventGst - discountAmount - couponDiscountAmount - actualWalletDeduction));
-
-    // Generate Ticket ID: Formula: hplc + date of event (DDMMYYYY) + sequential starting at 1709 (+1 each)
     const eventDateObj = new Date(event.date);
     const d = String(eventDateObj.getDate()).padStart(2, '0');
     const m = String(eventDateObj.getMonth() + 1).padStart(2, '0');
     const y = String(eventDateObj.getFullYear());
     const eventDateFormatted = `${d}${m}${y}`;
 
-    // Secure non-sequential ticket code generation (SEC-007)
     let ticketId = `hplc${eventDateFormatted}${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     while (await prisma.eventBooking.findUnique({ where: { id: ticketId } })) {
       ticketId = `hplc${eventDateFormatted}${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     }
 
-    const humanTierName = tierName || (
-      selectedTierKey === 'couple' ? 'Couple Pass' :
-      selectedTierKey === 'family4' ? 'Family Pass (4 Pax)' :
-      selectedTierKey === 'family6' ? 'Family Pass (6 Pax)' :
-      selectedTierKey === 'group5' ? 'Group Pass (5 Adults)' :
-      selectedTierKey === 'child' ? 'Child Pass' : 'Single Pass'
-    );
+    const humanTierName =
+      tierName ||
+      (selectedTierKey === 'couple'
+        ? 'Couple Pass'
+        : selectedTierKey === 'family4'
+          ? 'Family Pass (4 Pax)'
+          : selectedTierKey === 'family6'
+            ? 'Family Pass (6 Pax)'
+            : selectedTierKey === 'group5'
+              ? 'Group Pass (5 Adults)'
+              : selectedTierKey === 'child'
+                ? 'Child Pass'
+                : 'Single Pass');
 
-    // Only confirm immediately if event is free or wallet balance fully covers the ticket price
-    const isConfirmed = totalAmount === 0 || actualWalletDeduction >= totalAmount;
-    const bookingStatus = isConfirmed ? 'CONFIRMED' : 'PENDING';
+    const txRes = await prisma.$transaction(async (tx) => {
+      const freshEvent = await tx.upcomingEvent.findUnique({ where: { id: eventId } });
+      if (!freshEvent) return { notFound: true as const };
 
-    // Create booking and update ticketsSold & user wallet atomically
-    const txOperations: any[] = [
-      prisma.eventBooking.create({
+      const ticketsLeft = freshEvent.totalTickets - freshEvent.ticketsSold;
+      if (ticketsLeft < cleanTicketsCount) {
+        return { capacityError: `Only ${Math.max(0, ticketsLeft)} tickets remaining.` };
+      }
+
+      let eligibleWallet = 0;
+      if (requestedWalletDeduct > 0 && userId) {
+        const userRec = await tx.user.findUnique({ where: { id: userId }, select: { walletBalance: true } });
+        eligibleWallet = Math.min(requestedWalletDeduct, Math.max(0, userRec?.walletBalance || 0));
+      }
+
+      const breakdown = calculatePayableBreakdown({
+        serviceBaseAmount: basePrice,
+        discountAmount: discountAmount + couponDiscountAmount,
+        eventGst,
+        walletDeducted: eligibleWallet,
+        paymentMode: 'FULL',
+      });
+
+      const isConfirmed = breakdown.payableNow === 0;
+      const bookingStatus = isConfirmed ? 'CONFIRMED' : 'PENDING';
+
+      if (isConfirmed && breakdown.walletDeducted > 0 && userId) {
+        const debited = await tx.user.updateMany({
+          where: { id: userId, walletBalance: { gte: breakdown.walletDeducted } },
+          data: { walletBalance: { decrement: breakdown.walletDeducted } },
+        });
+        if (debited.count === 0) return { walletRace: true as const };
+        const userAfter = await tx.user.findUnique({ where: { id: userId }, select: { walletBalance: true } });
+        await tx.walletTransaction.create({
+          data: {
+            userId,
+            type: 'DEBIT',
+            amount: breakdown.walletDeducted,
+            balanceAfter: userAfter?.walletBalance ?? null,
+            reason: `100% Wallet payment for "${freshEvent.title}" pass`,
+          },
+        }).catch(() => {});
+      }
+
+      if (isConfirmed) {
+        const upEv = await tx.upcomingEvent.update({
+          where: { id: eventId },
+          data: { ticketsSold: { increment: cleanTicketsCount } },
+        });
+        if (upEv.ticketsSold > upEv.totalTickets) {
+          throw new Error('EVENT_SOLD_OUT');
+        }
+      }
+
+      const createdBooking = await tx.eventBooking.create({
         data: {
           id: ticketId,
           userId,
           eventId,
-          ticketsCount,
+          ticketsCount: cleanTicketsCount,
           tierType: selectedTierKey.toUpperCase(),
           tierName: humanTierName,
-          totalAmount,
-          paymentId: paymentId || (actualWalletDeduction > 0 ? 'WALLET_DISCOUNT' : null),
+          totalAmount: breakdown.payableNow,
+          paymentId: isConfirmed ? (breakdown.walletDeducted > 0 ? 'WALLET_PAID' : 'FREE_PASS') : null,
           referralCodeUsed: validatedReferralCode || appliedCouponCode,
           status: bookingStatus,
-        }
-      })
-    ];
+        },
+      });
 
-    if (isConfirmed) {
-      txOperations.push(
-        prisma.upcomingEvent.update({
-          where: { id: eventId },
-          data: { ticketsSold: { increment: ticketsCount } }
-        })
-      );
-    }
+      return { booking: createdBooking, isConfirmed, breakdown };
+    });
 
-    if (actualWalletDeduction > 0 && userId) {
-      txOperations.push(
-        prisma.user.update({
-          where: { id: userId },
-          data: { walletBalance: { decrement: actualWalletDeduction } }
-        })
-      );
-    }
+    if ('notFound' in txRes) return res.status(404).json({ success: false, error: 'Event not found.' });
+    if ('capacityError' in txRes) return res.status(400).json({ success: false, error: txRes.capacityError });
+    if ('walletRace' in txRes) return res.status(409).json({ success: false, error: 'Wallet balance changed during checkout.' });
 
-    const [booking] = await prisma.$transaction(txOperations);
+    const { booking, isConfirmed, breakdown } = txRes;
 
-    // Handle Referral Rewards - ONLY credit when booking is confirmed/paid (LOGIC-005)
+    // Handle Referral Rewards ONLY when confirmed cleanly
     if (referrerPartner && isConfirmed) {
       try {
-        const bonusReward = Math.max(150, 50 * ticketsCount);
+        const bonusReward = Math.max(150, 50 * cleanTicketsCount);
         await prisma.partner.update({
           where: { id: referrerPartner.id },
-          data: { walletBalance: { increment: bonusReward } }
+          data: { walletBalance: { increment: bonusReward } },
         });
 
         const refNotif = await prisma.notification.create({
           data: {
             title: '🎁 Referral Coins Credited!',
-            message: `A customer booked ${ticketsCount} pass(es) for ${event.title} using code ${validatedReferralCode}! ₹${bonusReward} coins credited to your wallet.`,
+            message: `A customer booked ${cleanTicketsCount} pass(es) for ${event.title} using code ${validatedReferralCode}! ₹${bonusReward} coins credited to your wallet.`,
             targetRole: 'PARTNER',
             type: 'IN_APP',
-          }
+          },
         });
         await prisma.partnerNotification.create({
-          data: { partnerId: referrerPartner.id, notificationId: refNotif.id, isRead: false }
+          data: { partnerId: referrerPartner.id, notificationId: refNotif.id, isRead: false },
         });
-      } catch (refErr) {
-        // Log silently
-      }
+      } catch {}
+    }
+
+    if (false) {
+      return sendSafeError(res, new Error('unreachable'));
     }
 
     res.status(201).json({ success: true, data: booking });

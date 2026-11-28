@@ -1,8 +1,7 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
+import prisma from '../lib/prisma';
 import bcrypt from 'bcryptjs';
-
-const prisma = new PrismaClient();
+import { sendSafeError } from '../utils/prismaErrors';
 
 export const getProfile = async (req: Request, res: Response) => {
   try {
@@ -34,10 +33,17 @@ export const getWallet = async (req: Request, res: Response) => {
     const userId = req.user?.id;
     if (!userId) return res.status(401).json({ success: false, error: 'Unauthorized' });
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, name: true, email: true, phone: true, walletBalance: true }
-    });
+    const [user, transactions] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, name: true, email: true, phone: true, walletBalance: true },
+      }),
+      prisma.walletTransaction.findMany({
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }).catch(() => []),
+    ]);
 
     if (!user) return res.status(404).json({ success: false, error: 'User not found' });
 
@@ -47,11 +53,12 @@ export const getWallet = async (req: Request, res: Response) => {
         walletBalance: user.walletBalance || 0,
         currency: 'INR',
         formatted: `₹${user.walletBalance || 0}`,
-        discountDescription: 'Applied automatically to reduce booking totals at checkout'
-      }
+        discountDescription: 'Applied automatically to reduce booking totals at checkout',
+        transactions,
+      },
     });
-  } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+  } catch (error) {
+    return sendSafeError(res, error, 'Failed to load wallet details.');
   }
 };
 
@@ -136,10 +143,30 @@ export const getUserBookings = async (req: Request, res: Response) => {
       orderBy: { createdAt: 'desc' }
     });
 
+    const vendorIds = Array.from(new Set(vendorBookings.map((b) => b.serviceId).filter(Boolean) as string[]));
+    const serviceMap = new Map<string, any>();
+    if (vendorIds.length > 0) {
+      const svcs = await prisma.partnerService.findMany({
+        where: { id: { in: vendorIds } },
+        select: { id: true, name: true, city: true, images: true, cancellationPolicy: true },
+      });
+      svcs.forEach((s) => serviceMap.set(s.id, s));
+    }
+
+    const enrichedVendorBookings = vendorBookings.map((vb) => {
+      const svc = vb.serviceId ? serviceMap.get(vb.serviceId) : null;
+      return {
+        ...vb,
+        service: svc || null,
+        serviceName: vb.venue?.name || svc?.name || 'Celebration Service',
+        cancellationPolicy: svc?.cancellationPolicy || 'FLEXIBLE',
+      };
+    });
+
     const eventBookings = await prisma.eventBooking.findMany({
       where: { userId },
       include: {
-        event: { select: { title: true, imageUrl: true, date: true, location: true } }
+        event: { select: { id: true, title: true, imageUrl: true, date: true, location: true } }
       },
       orderBy: { createdAt: 'desc' }
     });
@@ -169,16 +196,16 @@ export const getUserBookings = async (req: Request, res: Response) => {
       console.warn('Section bookings fetch warning:', sbErr);
     }
 
-    res.status(200).json({ 
-      success: true, 
+    res.status(200).json({
+      success: true,
       data: {
-        vendorBookings,
+        vendorBookings: enrichedVendorBookings,
         eventBookings,
         sectionBookings,
-      } 
+      }
     });
-  } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+  } catch (error) {
+    return sendSafeError(res, error, 'Failed to fetch user bookings.');
   }
 };
 

@@ -1,89 +1,111 @@
-import { PrismaClient } from '@prisma/client';
+import prisma from '../lib/prisma';
+import { PARTNER_COMMISSION_PERCENT } from '../services/pricing.service';
+import { roundCurrency, toRupees } from '../utils/money';
 
-const prisma = new PrismaClient();
+export const PLATFORM_FEE_PERCENTAGE = PARTNER_COMMISSION_PERCENT; // 5% platform partner commission
 
-export const PLATFORM_FEE_PERCENTAGE = 10; // 10% platform fee
-
+/**
+ * Atomic payment capture & partner payout allocation invoked by Razorpay webhook or payment reconciliation.
+ */
 export const processBookingPayment = async (
   bookingId: string,
   razorpayPaymentId: string,
-  amountInPaise: number
+  amountInPaise: number,
+  razorpayOrderId?: string
 ) => {
   return await prisma.$transaction(async (tx) => {
+    const existingCaptured = await tx.payment.findFirst({
+      where: { razorpayPaymentId, status: 'CAPTURED' },
+    });
+    if (existingCaptured) {
+      const existingBooking = await tx.booking.findUnique({ where: { id: bookingId }, include: { partner: true } });
+      return { booking: existingBooking, payment: existingCaptured, payout: null, alreadyProcessed: true };
+    }
+
     const booking = await tx.booking.findUnique({
       where: { id: bookingId },
-      include: { partner: true }
+      include: { partner: true },
     });
 
     if (!booking) throw new Error('Booking not found');
 
-    const totalAmountRs = amountInPaise / 100;
+    const totalAmountRs = toRupees(amountInPaise);
 
-    // Create Payment Record
-    const payment = await tx.payment.create({
-      data: {
+    // Deduct pending wallet portion atomically if booking hasn't captured yet and walletDeducted > 0
+    const pendingWallet = Number((booking as any).walletDeducted || 0);
+    if (booking.paymentStatus !== 'CAPTURED' && pendingWallet > 0 && booking.userId) {
+      const updatedUser = await tx.user.updateMany({
+        where: { id: booking.userId, walletBalance: { gte: pendingWallet } },
+        data: { walletBalance: { decrement: pendingWallet } },
+      });
+      if (updatedUser.count > 0) {
+        const freshUser = await tx.user.findUnique({ where: { id: booking.userId }, select: { walletBalance: true } });
+        await (tx as any).walletTransaction.create({
+          data: {
+            userId: booking.userId,
+            type: 'DEBIT',
+            amount: pendingWallet,
+            balanceAfter: freshUser?.walletBalance ?? null,
+            reason: `Wallet used for booking #${booking.ticketId || booking.id}`,
+            referenceId: booking.id,
+          },
+        }).catch(() => {});
+      }
+    }
+
+    const payment = await tx.payment.upsert({
+      where: { razorpayPaymentId },
+      create: {
+        bookingId,
+        amount: totalAmountRs,
+        currency: 'INR',
+        status: 'CAPTURED',
+        ...(razorpayOrderId ? { razorpayOrderId } : {}),
+        razorpayPaymentId,
+        capturedAt: new Date(),
+      },
+      update: {
         bookingId,
         amount: totalAmountRs,
         status: 'CAPTURED',
-        razorpayPaymentId,
-        capturedAt: new Date()
-      }
+        capturedAt: new Date(),
+      },
     });
 
-    // Update Booking Status
-    await tx.booking.update({
+    const updatedBooking = await tx.booking.update({
       where: { id: bookingId },
       data: {
-        status: 'CONFIRMED',
+        status: booking.status === 'COMPLETED' ? 'COMPLETED' : 'CONFIRMED',
         paymentStatus: 'CAPTURED',
-        razorpayPaymentId
-      }
+        razorpayPaymentId,
+        ...(razorpayOrderId ? { razorpayOrderId } : {}),
+        lockedUntil: null,
+      },
+      include: { partner: true },
     });
 
-    // Add Timeline Event
     await tx.bookingEvent.create({
       data: {
         bookingId,
         eventType: 'PAYMENT_CAPTURED',
-        description: `Payment of ₹${totalAmountRs} captured successfully via Razorpay (${razorpayPaymentId})`
-      }
+        description: `Payment of ₹${totalAmountRs} captured successfully via Razorpay (${razorpayPaymentId})`,
+      },
     });
 
-    // Ledger Math
-    const platformFee = (totalAmountRs * PLATFORM_FEE_PERCENTAGE) / 100;
-    const partnerPayable = totalAmountRs - platformFee;
+    const grossValue = Number((booking as any).fullAmount || booking.baseAmount || totalAmountRs);
+    const commissionFee = roundCurrency((grossValue * PLATFORM_FEE_PERCENTAGE) / 100);
+    const partnerPayable = Math.max(0, roundCurrency(grossValue - commissionFee));
 
-    // 1. Credit overall platform revenue (Gross)
     await tx.financialLedger.create({
       data: {
         type: 'CREDIT',
         entityId: bookingId,
         entityType: 'BOOKING',
         amount: totalAmountRs,
-        description: `Customer payment received for booking ${bookingId}`
-      }
+        description: `Customer online payment captured for booking ${booking.ticketId || bookingId}`,
+      },
     });
 
-    // 2. Create Partner Payout
-    const payout = await tx.payout.create({
-      data: {
-        partnerId: booking.partnerId,
-        amount: partnerPayable,
-        status: 'PENDING'
-      }
-    });
-
-    // 3. Ledger Liability for Payout
-    await tx.financialLedger.create({
-      data: {
-        type: 'DEBIT',
-        entityId: payout.id,
-        entityType: 'PAYOUT',
-        amount: partnerPayable,
-        description: `Partner payout allocated for booking ${bookingId}`
-      }
-    });
-
-    return { booking, payment, payout };
+    return { booking: updatedBooking, payment, partnerPayable, commissionFee };
   });
 };

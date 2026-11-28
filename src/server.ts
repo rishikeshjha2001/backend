@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -119,6 +120,7 @@ app.post('/api/v1/webhooks/razorpay', express.raw({ type: 'application/json' }),
 
 // 3. Body Parser
 app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // 4. HTTP Parameter Pollution Protection
 app.use(hpp());

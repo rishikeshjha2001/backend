@@ -23,7 +23,8 @@ import {
   updateAdvanceFilter,
   deleteAdvanceFilter,
 } from '../controllers/section.controller';
-import { optionalAuth, requireAdmin } from '../middleware/auth.middleware';
+import { optionalAuth, requireAdmin, requireAuth } from '../middleware/auth.middleware';
+import { cancelBooking } from '../controllers/bookings.controller';
 
 const router = Router();
 
@@ -43,6 +44,7 @@ router.delete('/filters/:id', requireAdmin, deleteAdvanceFilter);
 // Dynamic item bookings & booking lists (Must precede /:id)
 router.get('/bookings/my', optionalAuth, getMySectionBookings);
 router.get('/bookings/all', requireAdmin, getAllSectionBookings);
+router.post('/bookings/:id/cancel', requireAuth, cancelBooking);
 router.put('/bookings/:id/status', requireAdmin, updateSectionBookingStatus);
 
 router.get('/items/:itemId', getSectionItemById);

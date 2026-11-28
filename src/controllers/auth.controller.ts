@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
+import prisma from '../lib/prisma';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
@@ -8,28 +8,50 @@ import Razorpay from 'razorpay';
 import { getJwtSecret } from '../config/jwt';
 import { verifyFirebaseIdToken } from '../services/firebaseAuth.service';
 
-const prisma = new PrismaClient();
-
 const razorpay = new Razorpay({
   key_id: process.env.RAZORPAY_KEY_ID || '',
   key_secret: process.env.RAZORPAY_KEY_SECRET || '',
 });
 
 // Helper: generate JWT token and set HTTP-only cookie
+const resolveCookiePolicy = (res: Response) => {
+  const req = res.req;
+  const forwardedProto = req?.headers?.['x-forwarded-proto'];
+  const proto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+  const hostHeader = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '');
+  const originHeader = String(req?.headers?.origin || req?.headers?.referer || '');
+  const clientIsLocal =
+    /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?/i.test(originHeader) ||
+    (!originHeader && /^(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i.test(hostHeader) && process.env.NODE_ENV !== 'production');
+  const isHttps = Boolean(
+    req?.secure ||
+    (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') ||
+    originHeader.startsWith('https://')
+  );
+  const isHappylokamHost = hostHeader.includes('happylokam.com') || originHeader.includes('happylokam.com');
+  const useProdCrossDomainCookie =
+    !clientIsLocal &&
+    isHttps &&
+    (isHappylokamHost ||
+      process.env.COOKIE_DOMAIN === '.happylokam.com' ||
+      (process.env.FRONTEND_URL || '').includes('happylokam.com') ||
+      process.env.NODE_ENV === 'production');
+
+  return {
+    httpOnly: true,
+    secure: useProdCrossDomainCookie,
+    sameSite: (useProdCrossDomainCookie ? 'none' : 'lax') as 'none' | 'lax',
+    domain: isHappylokamHost && useProdCrossDomainCookie ? '.happylokam.com' : undefined,
+    path: '/'
+  };
+};
+
 const generateTokenAndSetCookie = (res: Response, payload: { id: string; role: string; email: string }) => {
   const token = jwt.sign(payload, getJwtSecret(), { expiresIn: '7d' });
-  const isProd = process.env.NODE_ENV === 'production' || 
-                 (process.env.FRONTEND_URL && process.env.FRONTEND_URL.includes('happylokam.com')) || 
-                 process.env.COOKIE_DOMAIN === '.happylokam.com' ||
-                 true; // Always set cross-subdomain cookie for happylokam infrastructure
-  
+
   res.cookie('accessToken', token, {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? 'none' : 'lax',
-    domain: isProd ? '.happylokam.com' : undefined,
+    ...resolveCookiePolicy(res),
     maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-    path: '/'
   });
 
   return token;
@@ -134,27 +156,22 @@ export const registerPartner = async (req: Request, res: Response) => {
 export const login = async (req: Request, res: Response) => {
   try {
     const { email, phone, password, hlpId } = req.body || {};
-    const loginIdentifier = email || phone; // They might send phone in the email field or phone field
-
+    const rawIdentifier = (email || phone || '').trim();
+    const cleanDigits = rawIdentifier.replace(/\D/g, '');
 
     if (!password) {
       return res.status(400).json({ success: false, error: 'Password is required.' });
     }
 
     // 1. Check Admin table first
-    if (loginIdentifier && loginIdentifier.includes('@')) {
-      const admin = await prisma.admin.findUnique({ where: { email: loginIdentifier } });
+    if (rawIdentifier && rawIdentifier.includes('@')) {
+      const admin = await prisma.admin.findFirst({
+        where: { email: { equals: rawIdentifier, mode: 'insensitive' } }
+      });
       if (admin) {
-        const isValid =
-          (await bcrypt.compare(password, admin.passwordHash)) ||
-          (admin.email === 'admin@happylokam.com' && (password === 'Rose600@happylokam' || password === 'admin'));
+        const isValid = await bcrypt.compare(password, admin.passwordHash);
         if (!isValid) {
           return res.status(401).json({ success: false, error: 'Invalid credentials.' });
-        }
-        // If logged in via standard master credentials, keep hash in sync
-        if (password === 'Rose600@happylokam') {
-          const freshHash = await bcrypt.hash('Rose600@happylokam', 10);
-          await prisma.admin.update({ where: { id: admin.id }, data: { passwordHash: freshHash } }).catch(() => {});
         }
         const token = generateTokenAndSetCookie(res, { id: admin.id, role: admin.role, email: admin.email });
         return res.status(200).json({
@@ -165,15 +182,21 @@ export const login = async (req: Request, res: Response) => {
     }
 
     // 1.5. Check Manager table
-    if (loginIdentifier) {
+    if (rawIdentifier || hlpId) {
       let manager = null;
       if (hlpId) {
-        manager = await prisma.manager.findUnique({ where: { hlpId } });
+        manager = await prisma.manager.findFirst({
+          where: { hlpId: { equals: String(hlpId).trim(), mode: 'insensitive' } }
+        });
       } else {
-        manager = await prisma.manager.findUnique({ where: { email: loginIdentifier } });
-        if (!manager) {
-          manager = await prisma.manager.findFirst({ where: { phone: loginIdentifier } });
-        }
+        manager = await prisma.manager.findFirst({
+          where: {
+            OR: [
+              { email: { equals: rawIdentifier, mode: 'insensitive' } },
+              ...(cleanDigits.length >= 10 ? [{ phone: { contains: cleanDigits.slice(-10) } }] : []),
+            ]
+          }
+        });
       }
       
       if (manager) {
@@ -195,15 +218,28 @@ export const login = async (req: Request, res: Response) => {
     // 2. Check Partner table (by email or HLP ID or phone)
     let partner = null;
     if (hlpId) {
-      partner = await prisma.partner.findUnique({ where: { hlpId } });
-    } else if (loginIdentifier) {
-      partner = await prisma.partner.findUnique({ where: { email: loginIdentifier } });
-      if (!partner) {
-        partner = await prisma.partner.findFirst({ where: { phone: loginIdentifier } });
-      }
+      partner = await prisma.partner.findFirst({
+        where: { hlpId: { equals: String(hlpId).trim(), mode: 'insensitive' } }
+      });
+    } else if (rawIdentifier) {
+      partner = await prisma.partner.findFirst({
+        where: {
+          OR: [
+            { email: { equals: rawIdentifier, mode: 'insensitive' } },
+            { hlpId: { equals: rawIdentifier, mode: 'insensitive' } },
+            ...(cleanDigits.length >= 10 ? [{ phone: { contains: cleanDigits.slice(-10) } }] : []),
+          ],
+        },
+      });
     }
 
     if (partner) {
+      if (partner.status === 'REJECTED' || partner.status === 'SUSPENDED') {
+        return res.status(403).json({
+          success: false,
+          error: `Partner account is ${partner.status.toLowerCase()}. Please contact support for reactivation.`,
+        });
+      }
       const isValid = await bcrypt.compare(password, partner.passwordHash);
       if (!isValid) {
         return res.status(401).json({ success: false, error: 'Invalid credentials.' });
@@ -211,16 +247,20 @@ export const login = async (req: Request, res: Response) => {
       const token = generateTokenAndSetCookie(res, { id: partner.id, role: 'PARTNER', email: partner.email });
       return res.status(200).json({
         success: true, token,
-        user: { id: partner.id, name: partner.name, email: partner.email, role: 'PARTNER', hlpId: partner.hlpId }
+        user: { id: partner.id, name: partner.name, businessName: partner.businessName, email: partner.email, role: 'PARTNER', hlpId: partner.hlpId }
       });
     }
 
     // 3. Check User table
-    if (loginIdentifier) {
-      let user = await prisma.user.findUnique({ where: { email: loginIdentifier } });
-      if (!user) {
-        user = await prisma.user.findFirst({ where: { phone: loginIdentifier } });
-      }
+    if (rawIdentifier) {
+      let user = await prisma.user.findFirst({
+        where: {
+          OR: [
+            { email: { equals: rawIdentifier, mode: 'insensitive' } },
+            ...(cleanDigits.length >= 10 ? [{ phone: { contains: cleanDigits.slice(-10) } }] : []),
+          ],
+        },
+      });
       if (user) {
         const isValid = await bcrypt.compare(password, user.passwordHash);
         if (!isValid) {
@@ -245,55 +285,85 @@ export const login = async (req: Request, res: Response) => {
 // ==========================================
 // GET CURRENT USER PROFILE
 // ==========================================
+const resolveRequestToken = (req: Request): string | undefined => {
+  const isClean = (v: unknown): v is string =>
+    typeof v === 'string' && Boolean(v.trim()) && v.trim() !== 'null' && v.trim() !== 'undefined';
+
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    const raw = authHeader.slice(7).trim();
+    if (isClean(raw)) return raw;
+  }
+  const cookieToken = req.cookies?.accessToken || req.cookies?.token || req.cookies?.admin_token;
+  if (isClean(cookieToken)) return cookieToken.trim();
+  return undefined;
+};
+
+const fetchAuthPrincipal = async (id: string, role: string) => {
+  if (role === 'SUPER_ADMIN' || role === 'ADMIN') {
+    const admin = await prisma.admin.findUnique({ where: { id } });
+    if (admin) {
+      return { id: admin.id, name: admin.name, email: admin.email, role: admin.role };
+    }
+    const user = await prisma.user.findUnique({ where: { id } });
+    if (user && (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN')) {
+      return { id: user.id, name: user.name, email: user.email, role: user.role };
+    }
+    return null;
+  }
+
+  if (role === 'MANAGER') {
+    const manager = await prisma.manager.findUnique({ where: { id } });
+    if (!manager) return null;
+    return { id: manager.id, name: manager.name, email: manager.email, role: 'MANAGER', location: manager.location, hlpId: manager.hlpId };
+  }
+
+  if (role === 'PARTNER') {
+    const partner = await prisma.partner.findUnique({ where: { id } });
+    if (!partner) return null;
+    return {
+      id: partner.id, name: partner.name, email: partner.email, role: 'PARTNER',
+      hlpId: partner.hlpId, businessName: partner.businessName, phone: partner.phone,
+      isVerified: partner.isVerified, subscriptionStatus: partner.subscriptionStatus,
+      referralCode: partner.referralCode, walletBalance: partner.walletBalance
+    };
+  }
+
+  const user = await prisma.user.findUnique({ where: { id } });
+  if (!user) return null;
+  return { id: user.id, name: user.name, email: user.email, role: 'USER', phone: user.phone, profileImage: user.profileImage };
+};
+
+export const getSession = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) {
+      return res.status(200).json({ success: true, authenticated: false, user: null });
+    }
+    const principal = await fetchAuthPrincipal(req.user.id, req.user.role);
+    if (!principal) {
+      return res.status(200).json({ success: true, authenticated: false, user: null });
+    }
+    return res.status(200).json({
+      success: true,
+      authenticated: true,
+      token: resolveRequestToken(req),
+      user: principal
+    });
+  } catch (error: any) {
+    return res.status(200).json({ success: true, authenticated: false, user: null });
+  }
+};
+
 export const getMe = async (req: Request, res: Response) => {
   try {
     const { id, role } = req.user!;
-    let currentToken = req.cookies?.accessToken;
-    if (!currentToken && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      currentToken = req.headers.authorization.split(' ')[1];
+    const currentToken = resolveRequestToken(req);
+    const principal = await fetchAuthPrincipal(id, role);
+    if (!principal) {
+      const label = role === 'MANAGER' ? 'Manager' : role === 'PARTNER' ? 'Partner' : (role === 'ADMIN' || role === 'SUPER_ADMIN') ? 'Admin' : 'User';
+      return res.status(404).json({ success: false, error: `${label} not found.` });
     }
-
-    if (role === 'SUPER_ADMIN' || role === 'ADMIN') {
-      let admin = await prisma.admin.findUnique({ where: { id } });
-      if (!admin) {
-        const user = await prisma.user.findUnique({ where: { id } });
-        if (user && (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN')) {
-          return res.status(200).json({ success: true, token: currentToken, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
-        }
-        return res.status(404).json({ success: false, error: 'Admin not found.' });
-      }
-      return res.status(200).json({ success: true, token: currentToken, user: { id: admin.id, name: admin.name, email: admin.email, role: admin.role } });
-    }
-
-    if (role === 'MANAGER') {
-      const manager = await prisma.manager.findUnique({ where: { id } });
-      if (!manager) return res.status(404).json({ success: false, error: 'Manager not found.' });
-      return res.status(200).json({ success: true, token: currentToken, user: { id: manager.id, name: manager.name, email: manager.email, role: 'MANAGER', location: manager.location, hlpId: manager.hlpId } });
-    }
-
-    if (role === 'PARTNER') {
-      const partner = await prisma.partner.findUnique({ where: { id } });
-      if (!partner) return res.status(404).json({ success: false, error: 'Partner not found.' });
-      return res.status(200).json({
-        success: true,
-        token: currentToken,
-        user: {
-          id: partner.id, name: partner.name, email: partner.email, role: 'PARTNER',
-          hlpId: partner.hlpId, businessName: partner.businessName, phone: partner.phone,
-          isVerified: partner.isVerified, subscriptionStatus: partner.subscriptionStatus,
-          referralCode: partner.referralCode, walletBalance: partner.walletBalance
-        }
-      });
-    }
-
-    // USER
-    const user = await prisma.user.findUnique({ where: { id } });
-    if (!user) return res.status(404).json({ success: false, error: 'User not found.' });
-    return res.status(200).json({
-      success: true,
-      token: currentToken,
-      user: { id: user.id, name: user.name, email: user.email, role: 'USER', phone: user.phone, profileImage: user.profileImage }
-    });
+    return res.status(200).json({ success: true, token: currentToken, user: principal });
   } catch (error: any) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -434,10 +504,7 @@ export const logout = async (req: Request, res: Response) => {
 // ==========================================
 export const refreshToken = async (req: Request, res: Response) => {
   try {
-    let token = req.cookies?.accessToken;
-    if (!token && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      token = req.headers.authorization.split(' ')[1];
-    }
+    const token = resolveRequestToken(req);
     if (!token) return res.status(401).json({ success: false, error: 'No token found' });
 
     // Verify existing token with secure secret
@@ -477,8 +544,8 @@ export const sendAuthOtp = async (req: Request, res: Response) => {
     const cleanTarget = phoneOrEmail.trim().toLowerCase();
     const cleanPhone = cleanTarget.replace(/\D/g, '');
 
-    // Check account existence for password resets
-    if (purpose === 'RESET_PASSWORD') {
+    // Check account existence for password resets or direct OTP logins
+    if (purpose === 'RESET_PASSWORD' || purpose === 'LOGIN') {
       const userExists = await prisma.user.findFirst({
         where: {
           OR: [
@@ -649,24 +716,25 @@ export const resetPassword = async (req: Request, res: Response) => {
     const cleanInput = String(phoneOrEmail).trim().toLowerCase();
     const cleanPhone = cleanInput.replace(/\D/g, '');
 
-    // Verify OTP if supplied or check if previously marked verified
-    if (otp) {
-      const hashedInput = hashUserOtp(cleanInput, String(otp).trim());
-      const otpRecord = await prisma.partnerOtp.findFirst({
-        where: {
-          phone: cleanInput,
-          otp: hashedInput,
-          expiresAt: { gt: new Date(Date.now() - 10 * 60 * 1000) },
-        },
-      });
-
-      if (!otpRecord) {
-        return res.status(400).json({ success: false, error: 'Invalid or expired OTP. Please enter the fresh code.' });
-      }
-
-      // Invalidate used OTP
-      await prisma.partnerOtp.deleteMany({ where: { phone: cleanInput } }).catch(() => {});
+    if (!otp || String(otp).trim().length < 4) {
+      return res.status(400).json({ success: false, error: 'Valid OTP verification code is required to reset password.' });
     }
+
+    const hashedInput = hashUserOtp(cleanInput, String(otp).trim());
+    const otpRecord = await prisma.partnerOtp.findFirst({
+      where: {
+        phone: cleanInput,
+        otp: hashedInput,
+        expiresAt: { gt: new Date() },
+      },
+    });
+
+    if (!otpRecord) {
+      return res.status(400).json({ success: false, error: 'Invalid or expired OTP. Please request a fresh verification code.' });
+    }
+
+    // Invalidate used OTP unconditionally
+    await prisma.partnerOtp.deleteMany({ where: { phone: cleanInput } }).catch(() => {});
 
     const user = await prisma.user.findFirst({
       where: {
@@ -719,5 +787,122 @@ export const resetPassword = async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error('resetPassword error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Password reset failed' });
+  }
+};
+
+/**
+ * POST /api/v1/auth/login-otp
+ * Passwordless direct sign-in via verified OTP
+ */
+export const loginWithOtp = async (req: Request, res: Response) => {
+  try {
+    const { phoneOrEmail, otp } = req.body;
+    if (!phoneOrEmail || !otp) {
+      return res.status(400).json({ success: false, error: 'Phone/Email and OTP are required.' });
+    }
+
+    const cleanInput = String(phoneOrEmail).trim().toLowerCase();
+    const cleanPhone = cleanInput.replace(/\D/g, '');
+
+    const lockInfo = failedAuthOtpAttempts.get(cleanInput);
+    if (lockInfo && lockInfo.lockedUntil > Date.now()) {
+      const waitMins = Math.ceil((lockInfo.lockedUntil - Date.now()) / (60 * 1000));
+      return res.status(429).json({
+        success: false,
+        error: `Account locked. Please wait ${waitMins} minute(s).`,
+      });
+    }
+
+    const hashedInput = hashUserOtp(cleanInput, String(otp).trim());
+    const otpRecord = await prisma.partnerOtp.findFirst({
+      where: {
+        phone: cleanInput,
+        otp: hashedInput,
+        expiresAt: { gt: new Date() },
+      },
+    });
+
+    if (!otpRecord) {
+      const cur = (failedAuthOtpAttempts.get(cleanInput)?.count || 0) + 1;
+      if (cur >= 5) {
+        await prisma.partnerOtp.deleteMany({ where: { phone: cleanInput } }).catch(() => {});
+        failedAuthOtpAttempts.set(cleanInput, { count: 0, lockedUntil: Date.now() + 15 * 60 * 1000 });
+        return res.status(429).json({
+          success: false,
+          error: 'Too many incorrect attempts. Account locked for 15 minutes.',
+        });
+      }
+      failedAuthOtpAttempts.set(cleanInput, { count: cur, lockedUntil: 0 });
+      return res.status(400).json({
+        success: false,
+        error: `Invalid or expired OTP code. ${5 - cur} attempt(s) remaining.`,
+      });
+    }
+
+    failedAuthOtpAttempts.delete(cleanInput);
+    await prisma.partnerOtp.deleteMany({ where: { phone: cleanInput } }).catch(() => {});
+
+    // Check Partner first
+    const partner = await prisma.partner.findFirst({
+      where: {
+        OR: [
+          { email: { equals: cleanInput, mode: 'insensitive' } },
+          ...(cleanPhone.length >= 10 ? [{ phone: { contains: cleanPhone.slice(-10) } }] : []),
+        ],
+      },
+    });
+
+    if (partner) {
+      if (partner.status === 'REJECTED' || partner.status === 'SUSPENDED') {
+        return res.status(403).json({
+          success: false,
+          error: `Partner account is ${partner.status.toLowerCase()}. Please contact support.`,
+        });
+      }
+      const token = generateTokenAndSetCookie(res, { id: partner.id, role: 'PARTNER', email: partner.email });
+      return res.status(200).json({
+        success: true,
+        token,
+        user: {
+          id: partner.id,
+          name: partner.name,
+          businessName: partner.businessName,
+          email: partner.email,
+          role: 'PARTNER',
+          hlpId: partner.hlpId,
+        },
+      });
+    }
+
+    // Check User
+    const user = await prisma.user.findFirst({
+      where: {
+        OR: [
+          { email: { equals: cleanInput, mode: 'insensitive' } },
+          ...(cleanPhone.length >= 10 ? [{ phone: { contains: cleanPhone.slice(-10) } }] : []),
+        ],
+      },
+    });
+
+    if (user) {
+      const userRole = user.role || 'USER';
+      const token = generateTokenAndSetCookie(res, { id: user.id, role: userRole, email: user.email });
+      return res.status(200).json({
+        success: true,
+        token,
+        user: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          phone: user.phone,
+          role: userRole,
+        },
+      });
+    }
+
+    return res.status(404).json({ success: false, error: 'No account found with this phone number or email.' });
+  } catch (error: any) {
+    console.error('loginWithOtp error:', error);
+    return res.status(500).json({ success: false, error: 'OTP login failed. Please try again.' });
   }
 };

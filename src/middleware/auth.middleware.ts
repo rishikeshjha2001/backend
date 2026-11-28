@@ -1,9 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
-import { PrismaClient } from '@prisma/client';
+import prisma from '../lib/prisma';
 import { getJwtSecret } from '../config/jwt';
 
-const prisma = new PrismaClient();
 const getSecret = () => getJwtSecret();
 
 // Extend Express Request type
@@ -23,53 +22,70 @@ declare global {
  * Extracts and verifies JWT from Authorization header or accessToken cookie.
  * Attaches decoded user to req.user
  */
-export const requireAuth = (req: Request, res: Response, next: NextFunction) => {
-  try {
-    let token: string | undefined;
+const isUsableToken = (value: unknown): value is string => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return Boolean(trimmed) && trimmed !== 'null' && trimmed !== 'undefined';
+};
 
-    // 1. Check Authorization header
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.split(' ')[1];
+const extractCandidateTokens = (req: Request): string[] => {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (raw: unknown) => {
+    if (!isUsableToken(raw)) return;
+    const clean = raw.trim().replace(/^Bearer\s+/i, '').trim();
+    if (isUsableToken(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      candidates.push(clean);
     }
+  };
 
-    // 2. Check cookie (supports accessToken, token, admin_token)
-    if (!token && req.cookies) {
-      token = req.cookies.accessToken || req.cookies.token || req.cookies.admin_token;
-    }
-
-    if (!token) {
-      return res.status(401).json({ success: false, error: 'Authentication required. Please login.' });
-    }
-
-    // 3. Verify JWT
-    const decoded = jwt.verify(token, getSecret()) as { id: string; role: string; email: string };
-    req.user = decoded;
-    next();
-  } catch (error) {
-    return res.status(401).json({ success: false, error: 'Invalid or expired token. Please login again.' });
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    addCandidate(authHeader.slice(7));
   }
+
+  if (req.cookies) {
+    addCandidate(req.cookies.accessToken);
+    addCandidate(req.cookies.token);
+    addCandidate(req.cookies.admin_token);
+  }
+
+  return candidates;
+};
+
+export const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+  const candidates = extractCandidateTokens(req);
+  if (candidates.length === 0) {
+    return res.status(401).json({ success: false, error: 'Authentication required. Please login.' });
+  }
+
+  for (const token of candidates) {
+    try {
+      const decoded = jwt.verify(token, getSecret()) as { id: string; role: string; email: string };
+      req.user = decoded;
+      return next();
+    } catch {
+      // Try next candidate token before failing with 401
+    }
+  }
+
+  return res.status(401).json({ success: false, error: 'Invalid or expired token. Please login again.' });
 };
 
 /**
  * Optional authentication: decodes user if token exists, otherwise proceeds as guest
  */
 export const optionalAuth = (req: Request, res: Response, next: NextFunction) => {
-  try {
-    let token: string | undefined;
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.split(' ')[1];
-    }
-    if (!token && req.cookies) {
-      token = req.cookies.accessToken || req.cookies.token || req.cookies.admin_token;
-    }
-    if (token) {
+  const candidates = extractCandidateTokens(req);
+  for (const token of candidates) {
+    try {
       const decoded = jwt.verify(token, getSecret()) as { id: string; role: string; email: string };
       req.user = decoded;
+      break;
+    } catch {
+      // Try next candidate or continue as guest
     }
-  } catch (error) {
-    // Guest access, proceed cleanly
   }
   next();
 };
@@ -148,16 +164,10 @@ export const requireAdmin = async (req: Request, res: Response, next: NextFuncti
       }
     }
 
-    // If master admin password or header is provided
-    const adminHeaderKey = req.headers['x-admin-key'] || req.headers['x-admin-secret'];
-    if (adminHeaderKey === 'Rose600@happylokam' || adminHeaderKey === 'happylokam_admin_master') {
-      req.user = { id: 'admin_master', role: 'ADMIN', email: 'admin@happylokam.com' };
-      return next();
-    }
-
     return res.status(403).json({ success: false, error: 'Admin access required. Please login as admin.' });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: 'Admin authorization error: ' + err.message });
+    console.error('Admin authorization error:', err);
+    return res.status(500).json({ success: false, error: 'Admin authorization failed.' });
   }
 };
 

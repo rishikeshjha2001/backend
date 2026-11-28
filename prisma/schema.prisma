@@ -161,6 +161,7 @@ model PartnerService {
   images         String[]
   documents      String[]  // GST cert, trade license, etc.
   features       String[]  // e.g. ["AC Hall", "Parking", "Valet"]
+  tags           String[]  @default([])
   location       String
   city           String
   mapUrl         String?
@@ -249,6 +250,7 @@ model Booking {
   user        User     @relation(fields: [userId], references: [id])
   venueId     String?
   venue       Venue?   @relation(fields: [venueId], references: [id])
+  serviceId   String?
   partnerId   String
   partner     Partner  @relation("PartnerBookings", fields: [partnerId], references: [id])
   date        DateTime
@@ -259,7 +261,18 @@ model Booking {
   platformFee     Float    @default(0)
   taxAmount       Float    @default(0)
   discountAmount  Float    @default(0)
+  walletDeducted  Float    @default(0)
+  fullAmount      Float    @default(0)
   totalAmount     Float
+  paymentMode     String?  @default("FULL") // FULL or TOKEN
+  bookingOption   String?  // FULL_VENUE, PER_PLATE, PACKAGE, DEFAULT
+  hallIncluded    Boolean  @default(false)
+  balanceDue      Float    @default(0)
+  refundedAmount  Float    @default(0)
+  cancellationReason String?
+  cancelledBy     String?
+  cancelledAt     DateTime?
+  notes           String?
 
   // Tracking
   referralCodeUsed String? // The specific QR/Link code used by the customer
@@ -311,6 +324,9 @@ model Payment {
   id                String   @id @default(cuid())
   bookingId         String?
   booking           Booking? @relation(fields: [bookingId], references: [id])
+  eventBookingId    String?
+  sectionBookingId  String?
+  partnerSubscriptionId String?
   amount            Float
   currency          String   @default("INR")
   status            String   @default("CREATED") // CREATED, PENDING, AUTHORIZED, CAPTURED, FAILED, CANCELLED, REFUND_PENDING, REFUNDED
@@ -323,6 +339,12 @@ model Payment {
 
   events            PaymentEvent[]
   refunds           Refund[]
+  lokSafariBookingId String?
+
+  @@index([bookingId])
+  @@index([eventBookingId])
+  @@index([sectionBookingId])
+  @@index([lokSafariBookingId])
 }
 
 model PaymentEvent {
@@ -349,11 +371,32 @@ model Payout {
   id               String   @id @default(cuid())
   partnerId        String
   partner          Partner  @relation(fields: [partnerId], references: [id])
+  bookingId        String?
+  sectionBookingId String?
+  grossAmount      Float    @default(0)
+  commissionFee    Float    @default(0)
   amount           Float
   status           String   @default("PENDING") // PENDING, PROCESSING, PROCESSED, FAILED
   referenceId      String?
   settlementDate   DateTime?
   createdAt        DateTime @default(now())
+
+  @@index([partnerId])
+}
+
+model WalletTransaction {
+  id           String   @id @default(cuid())
+  userId       String?
+  partnerId    String?
+  type         String   // CREDIT, DEBIT
+  amount       Float
+  balanceAfter Float?
+  reason       String
+  referenceId  String?
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+  @@index([partnerId])
 }
 
 model FinancialLedger {
@@ -394,6 +437,8 @@ model Venue {
   partner     Partner  @relation(fields: [partnerId], references: [id])
   name        String
   description String
+  subCategory String?
+  tags        String[] @default([])
   city        String
   price       Float
   images      String[]
@@ -434,6 +479,31 @@ model LokSafariPackage {
   status      String   @default("Draft")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  bookings    LokSafariBooking[]
+}
+
+model LokSafariBooking {
+  id             String           @id @default(cuid())
+  packageId      String
+  safariPackage  LokSafariPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  userId         String?
+  userName       String
+  userPhone      String
+  userEmail      String?
+  bookingDate    String
+  quantity       Int              @default(1)
+  baseAmount     Float            @default(0)
+  taxAmount      Float            @default(0)
+  walletDeducted Float            @default(0)
+  totalAmount    Float
+  status         String           @default("PENDING") // PENDING, CONFIRMED, CANCELLED, COMPLETED
+  paymentStatus  String           @default("PENDING") // PENDING, PAID, REFUNDED
+  ticketCode     String           @unique
+  notes          String?
+  createdAt      DateTime         @default(now())
+
+  @@index([packageId])
+  @@index([userId])
 }
 
 model UpcomingEvent {
@@ -761,7 +831,20 @@ model CustomSectionBooking {
   checkedInAt   DateTime?
   lockedUntil   DateTime?          // Concurrency slot lock
   itemType      String             @default("BOOKING")
+  baseAmount    Float              @default(0)
+  platformFee   Float              @default(0)
+  taxAmount     Float              @default(0)
+  discountAmount Float             @default(0)
+  walletDeducted Float             @default(0)
+  fullAmount    Float              @default(0)
   totalAmount   Float
+  paymentMode   String?            @default("FULL") // FULL or TOKEN
+  bookingOption String?            // FULL_VENUE, PER_PLATE, PACKAGE, DEFAULT
+  hallIncluded  Boolean            @default(false)
+  balanceDue    Float              @default(0)
+  refundedAmount Float             @default(0)
+  cancellationReason String?
+  cancelledAt   DateTime?
   status        String             @default("CONFIRMED") // CONFIRMED, COMPLETED, CANCELLED
   ticketCode    String             @unique // e.g. "HL-TCK-92813"
   paymentStatus String             @default("PAID")

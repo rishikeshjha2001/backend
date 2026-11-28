@@ -1,27 +1,47 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
+import prisma from '../lib/prisma';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { razorpayClient, verifyPaymentSignature } from '../services/razorpay.service';
 import { logAdminActivity } from './adminActivity.controller';
+import { processUploadedImages } from '../services/imageStorage.service';
+import { resolveEntityBookingMode, PARTNER_COMMISSION_PERCENT, calculateCancellationRefund } from '../services/pricing.service';
+import { roundCurrency, toRupees } from '../utils/money';
+import { sendSafeError } from '../utils/prismaErrors';
 
 import crypto from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { verifyFirebaseIdToken } from '../services/firebaseAuth.service';
 
-const prisma = new PrismaClient();
-
 // Helper to set secure HTTP-only cookie for partner sessions
 const setPartnerTokenCookie = (res: Response, token: string) => {
-  const isProd = process.env.NODE_ENV === 'production' || 
-                 (process.env.FRONTEND_URL && process.env.FRONTEND_URL.includes('happylokam.com')) || 
-                 process.env.COOKIE_DOMAIN === '.happylokam.com' ||
-                 true; // Always set cross-subdomain cookie for happylokam infrastructure
+  const req = res.req;
+  const forwardedProto = req?.headers?.['x-forwarded-proto'];
+  const proto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+  const hostHeader = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '');
+  const originHeader = String(req?.headers?.origin || req?.headers?.referer || '');
+  const clientIsLocal =
+    /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?/i.test(originHeader) ||
+    (!originHeader && /^(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i.test(hostHeader) && process.env.NODE_ENV !== 'production');
+  const isHttps = Boolean(
+    req?.secure ||
+    (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') ||
+    originHeader.startsWith('https://')
+  );
+  const isHappylokamHost = hostHeader.includes('happylokam.com') || originHeader.includes('happylokam.com');
+  const useProdCrossDomainCookie =
+    !clientIsLocal &&
+    isHttps &&
+    (isHappylokamHost ||
+      process.env.COOKIE_DOMAIN === '.happylokam.com' ||
+      (process.env.FRONTEND_URL || '').includes('happylokam.com') ||
+      process.env.NODE_ENV === 'production');
+
   res.cookie('accessToken', token, {
     httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? 'none' : 'lax',
-    domain: isProd ? '.happylokam.com' : undefined,
+    secure: useProdCrossDomainCookie,
+    sameSite: useProdCrossDomainCookie ? 'none' : 'lax',
+    domain: isHappylokamHost && useProdCrossDomainCookie ? '.happylokam.com' : undefined,
     maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
     path: '/',
   });
@@ -171,6 +191,8 @@ export const registerPartner = async (req: Request, res: Response) => {
         email: partner.email,
         phone: partner.phone,
         businessName: partner.businessName,
+        categories: partner.categories,
+        location: partner.location,
         referralCode: partner.referralCode,
         status: partner.status,
         isVerified: partner.isVerified,
@@ -315,6 +337,8 @@ export const updatePartnerProfile = async (req: Request, res: Response) => {
   try {
     const { name, phone, businessName, categories, location, ownerName, gstNumber, panNumber, bankAccount, bankIfsc } = req.body;
 
+    const safeBankAccount = bankAccount && !String(bankAccount).includes('*') ? String(bankAccount).trim() : undefined;
+
     const updated = await prisma.partner.update({
       where: { id: req.user!.id },
       data: {
@@ -324,17 +348,22 @@ export const updatePartnerProfile = async (req: Request, res: Response) => {
         ...(categories && { categories }),
         ...(location && { location }),
         ...(ownerName && { ownerName }),
-        ...(gstNumber && { gstNumber }),
-        ...(panNumber && { panNumber }),
-        ...(bankAccount && { bankAccount }),
-        ...(bankIfsc && { bankIfsc }),
+        ...(gstNumber !== undefined && { gstNumber: gstNumber || null }),
+        ...(panNumber !== undefined && { panNumber: panNumber || null }),
+        ...(safeBankAccount !== undefined && { bankAccount: safeBankAccount }),
+        ...(bankIfsc !== undefined && { bankIfsc: bankIfsc || null }),
       },
     });
+
+    const maskedData = {
+      ...updated,
+      bankAccount: updated.bankAccount ? `****${updated.bankAccount.slice(-4)}` : null,
+    };
 
     return res.json({
       success: true,
       message: 'Profile updated successfully.',
-      data: updated,
+      data: maskedData,
     });
   } catch (error: any) {
     console.error('Update partner profile error:', error);
@@ -693,7 +722,7 @@ export const getPartnerReferrals = async (req: Request, res: Response) => {
 
     const totalReferred = referredPartners.length;
     const activeReferred = referredPartners.filter((p) => p.status === 'VERIFIED' || p.isVerified).length;
-    const referralBonusEarned = totalReferred * 500; // Rs. 500 per partner signup
+    const referralBonusEarned = activeReferred * 500; // Rs. 500 per verified referred partner
     const bookingRevenueGenerated = referralBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
 
     return res.json({
@@ -771,30 +800,140 @@ export const validateReferralCode = async (req: Request, res: Response) => {
 
 /**
  * GET /api/v1/partners/services
+ * Returns both PartnerService and Venue records belonging to the partner.
  */
 export const getPartnerServices = async (req: Request, res: Response) => {
   try {
-    const services = await prisma.partnerService.findMany({
-      where: { partnerId: req.user!.id },
-      orderBy: { createdAt: 'desc' },
+    const partnerId = req.user!.id;
+    const [services, venues] = await Promise.all([
+      prisma.partnerService.findMany({
+        where: { partnerId },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.venue.findMany({
+        where: { partnerId },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+
+    const normalizedServices = services.map((s) => {
+      const cfg = resolveEntityBookingMode(s);
+      return {
+        ...s,
+        venueBookingMode: cfg.venueBookingMode,
+        hallIncludedWithPlates: cfg.hallIncludedWithPlates,
+      };
     });
 
-    return res.json({ success: true, data: services, count: services.length });
-  } catch (error: any) {
+    const normalizedVenues = venues.map((v) => {
+      const cfg = resolveEntityBookingMode(v);
+      return {
+        id: v.id,
+        partnerId: v.partnerId,
+        name: v.name,
+        description: v.description,
+        category: 'VENUE',
+        subCategory: v.subCategory,
+        pricing: v.price,
+        pricingUnit: cfg.venueBookingMode === 'PER_PLATE' ? 'PER_PLATE' : 'PER_EVENT',
+        capacity: v.maxGuests,
+        minGuests: (v.amenitiesPolicy as any)?.minGuests || 50,
+        maxGuests: v.maxGuests,
+        pricePerPlate: v.pricePerPlate || v.pricePerPlateVeg || null,
+        pricePerPlateVeg: v.pricePerPlateVeg || v.pricePerPlate || null,
+        pricePerPlateNonVeg: v.pricePerPlateNonVeg || null,
+        baseHallPrice: v.baseHallPrice ?? v.price ?? 0,
+        venueBookingMode: cfg.venueBookingMode,
+        hallIncludedWithPlates: cfg.hallIncludedWithPlates,
+        images: Array.isArray(v.images) ? v.images : [],
+        features: Array.isArray((v.amenitiesPolicy as any)?.features) ? (v.amenitiesPolicy as any).features : [],
+        tags: Array.isArray(v.tags) ? v.tags : [],
+        location: (v.amenitiesPolicy as any)?.fullAddress || v.city,
+        city: v.city,
+        mapUrl: v.mapUrl,
+        latitude: v.latitude,
+        longitude: v.longitude,
+        supportedCelebrations: v.supportedCelebrations || [],
+        celebrationPricing: v.celebrationPricing,
+        amenitiesPolicy: v.amenitiesPolicy,
+        addOnServices: v.addOnServices,
+        customServices: v.customServices,
+        packages: v.packages,
+        status: v.status === 'Active' ? 'APPROVED' : v.status,
+        isActive: v.status !== 'INACTIVE' && v.status !== 'REJECTED' && v.status !== 'SUSPENDED',
+        rating: 4.9,
+        totalBookings: 0,
+        createdAt: v.createdAt,
+        entityType: 'VENUE',
+      };
+    });
+
+    const combined = [...normalizedServices, ...normalizedVenues].sort(
+      (a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+
+    return res.json({ success: true, data: combined, count: combined.length });
+  } catch (error) {
     console.error('Get services error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to fetch services.' });
+    return sendSafeError(res, error, 'Failed to fetch services.');
   }
 };
+
+/**
+ * GET /api/v1/partners/services/:id
+ */
+export const getPartnerServiceById = async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const partnerId = req.user!.id;
+
+    const svc = await prisma.partnerService.findFirst({ where: { id, partnerId } });
+    if (svc) {
+      const cfg = resolveEntityBookingMode(svc);
+      return res.json({
+        success: true,
+        data: { ...svc, venueBookingMode: cfg.venueBookingMode, hallIncludedWithPlates: cfg.hallIncludedWithPlates },
+      });
+    }
+
+    const venue = await prisma.venue.findFirst({ where: { id, partnerId } });
+    if (venue) {
+      const cfg = resolveEntityBookingMode(venue);
+      return res.json({
+        success: true,
+        data: {
+          ...venue,
+          category: 'VENUE',
+          pricing: venue.price,
+          pricingUnit: cfg.venueBookingMode === 'PER_PLATE' ? 'PER_PLATE' : 'PER_EVENT',
+          capacity: venue.maxGuests,
+          venueBookingMode: cfg.venueBookingMode,
+          hallIncludedWithPlates: cfg.hallIncludedWithPlates,
+          location: (venue.amenitiesPolicy as any)?.fullAddress || venue.city,
+          status: venue.status === 'Active' ? 'APPROVED' : venue.status,
+          isActive: venue.status !== 'INACTIVE' && venue.status !== 'REJECTED',
+        },
+      });
+    }
+
+    return res.status(404).json({ success: false, error: 'Service not found.' });
+  } catch (error) {
+    return sendSafeError(res, error, 'Failed to load service details.');
+  }
+};
+
+const hasNumericInput = (val: any): boolean =>
+  val !== undefined && val !== null && String(val).trim() !== '' && !isNaN(Number(val));
 
 /**
  * POST /api/v1/partners/services
  */
 export const addPartnerService = async (req: Request, res: Response) => {
   try {
-    const { name, description, category, subCategory, pricing, pricingUnit, capacity, images, documents, features, location, city } = req.body;
+    const { name, description, category, subCategory, pricing, pricingUnit, capacity, images, documents, features, tags, location, city } = req.body;
 
-    if (!name || !description || !category || !pricing) {
-      return res.status(400).json({ success: false, error: 'Name, description, category, and pricing are required.' });
+    if (!name || !description || !category || !hasNumericInput(pricing)) {
+      return res.status(400).json({ success: false, error: 'Name, description, category, and valid pricing are required.' });
     }
 
     const partner = await prisma.partner.findUnique({ where: { id: req.user!.id } });
@@ -802,51 +941,75 @@ export const addPartnerService = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Partner not found.' });
     }
 
+    const normalizedTags: string[] = Array.isArray(tags)
+      ? tags.map((t: any) => String(t).trim()).filter(Boolean)
+      : (typeof tags === 'string' ? tags.split(',').map((t) => t.trim()).filter(Boolean) : []);
+    const normalizedFeatures: string[] = Array.isArray(features)
+      ? features.map((f: any) => String(f).trim()).filter(Boolean)
+      : (typeof features === 'string' ? features.split(',').map((f) => f.trim()).filter(Boolean) : []);
+
+    const host = req.get('host') || 'happylokam.com';
+    const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
+    const cleanImages = Array.isArray(images) ? processUploadedImages(images, host, protocol) : [];
+
+    const parsedVeg = hasNumericInput(req.body.pricePerPlateVeg)
+      ? parseFloat(String(req.body.pricePerPlateVeg))
+      : hasNumericInput(req.body.pricePerPlate)
+        ? parseFloat(String(req.body.pricePerPlate))
+        : null;
+    const parsedNonVeg = hasNumericInput(req.body.pricePerPlateNonVeg) ? parseFloat(String(req.body.pricePerPlateNonVeg)) : null;
+    const parsedHall = hasNumericInput(req.body.baseHallPrice) ? parseFloat(String(req.body.baseHallPrice)) : null;
+
     const service = await prisma.partnerService.create({
       data: {
         partnerId: req.user!.id,
-        name,
-        description,
-        category,
-        subCategory: subCategory || null,
-        pricing: parseFloat(pricing),
+        name: String(name).trim(),
+        description: String(description).trim(),
+        category: String(category).trim().toUpperCase(),
+        subCategory: subCategory ? String(subCategory).trim() : null,
+        pricing: parseFloat(String(pricing)),
         pricingUnit: pricingUnit || 'PER_EVENT',
-        capacity: capacity ? parseInt(capacity) : null,
-        minGuests: req.body.minGuests ? parseInt(String(req.body.minGuests)) : 50,
-        maxGuests: req.body.maxGuests ? parseInt(String(req.body.maxGuests)) : 500,
+        capacity: hasNumericInput(capacity) ? parseInt(String(capacity), 10) : null,
+        minGuests: hasNumericInput(req.body.minGuests) ? Math.max(1, parseInt(String(req.body.minGuests), 10)) : 1,
+        maxGuests: hasNumericInput(req.body.maxGuests) ? parseInt(String(req.body.maxGuests), 10) : 500,
         blackoutDates: Array.isArray(req.body.blackoutDates) ? req.body.blackoutDates : [],
         slotTimes: Array.isArray(req.body.slotTimes) ? req.body.slotTimes : [],
-        advanceNoticeHours: req.body.advanceNoticeHours ? parseInt(String(req.body.advanceNoticeHours)) : 24,
+        advanceNoticeHours: hasNumericInput(req.body.advanceNoticeHours) ? parseInt(String(req.body.advanceNoticeHours), 10) : 24,
         autoAccept: req.body.autoAccept !== undefined ? Boolean(req.body.autoAccept) : true,
-        pricePerPlate: req.body.pricePerPlate ? parseFloat(String(req.body.pricePerPlate)) : null,
-        baseHallPrice: req.body.baseHallPrice ? parseFloat(String(req.body.baseHallPrice)) : null,
-        pricePerGuest: req.body.pricePerGuest ? parseFloat(String(req.body.pricePerGuest)) : null,
+        pricePerPlate: parsedVeg,
+        pricePerPlateVeg: parsedVeg,
+        pricePerPlateNonVeg: parsedNonVeg,
+        baseHallPrice: parsedHall,
+        pricePerGuest: hasNumericInput(req.body.pricePerGuest) ? parseFloat(String(req.body.pricePerGuest)) : null,
         cancellationPolicy: req.body.cancellationPolicy || 'FLEXIBLE',
-        images: Array.isArray(images) ? images : [],
+        images: cleanImages,
         documents: Array.isArray(documents) ? documents : [],
-        features: Array.isArray(features) ? features : [],
+        features: normalizedFeatures,
+        tags: normalizedTags,
         location: location || partner.location,
         city: city || partner.location,
         mapUrl: req.body.mapUrl || null,
-        latitude: req.body.latitude ? parseFloat(String(req.body.latitude)) : null,
-        longitude: req.body.longitude ? parseFloat(String(req.body.longitude)) : null,
+        latitude: hasNumericInput(req.body.latitude) ? parseFloat(String(req.body.latitude)) : null,
+        longitude: hasNumericInput(req.body.longitude) ? parseFloat(String(req.body.longitude)) : null,
         supportedCelebrations: Array.isArray(req.body.supportedCelebrations) ? req.body.supportedCelebrations : [],
         celebrationPricing: req.body.celebrationPricing ? req.body.celebrationPricing : null,
         amenitiesPolicy: req.body.amenitiesPolicy ? req.body.amenitiesPolicy : null,
         addOnServices: Array.isArray(req.body.addOnServices) ? req.body.addOnServices : null,
+        customServices: Array.isArray(req.body.customServices) ? req.body.customServices : null,
         packages: Array.isArray(req.body.packages) ? req.body.packages : null,
-        status: 'PENDING_REVIEW', // Needs admin approval
+        status: 'APPROVED',
+        isActive: true,
       },
     });
 
     return res.status(201).json({
       success: true,
-      message: 'Service added! It will be visible after verification by HappyLokam Support.',
+      message: 'Service published and live on HappyLokam!',
       data: service,
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Add service error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to add service.' });
+    return sendSafeError(res, error, 'Failed to add service.');
   }
 };
 
@@ -856,82 +1019,133 @@ export const addPartnerService = async (req: Request, res: Response) => {
 export const updatePartnerService = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
+    const host = req.get('host') || 'happylokam.com';
+    const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
     const existing = await prisma.partnerService.findFirst({
       where: { id, partnerId: req.user!.id },
     });
 
     if (!existing) {
-      return res.status(404).json({ success: false, error: 'Service not found.' });
+      const existingVenue = await prisma.venue.findFirst({ where: { id, partnerId: req.user!.id } });
+      if (!existingVenue) {
+        return res.status(404).json({ success: false, error: 'Service not found.' });
+      }
+      const { name, description, subCategory, pricing, capacity, images, tags, location, city, isActive } = req.body;
+      const cleanImages = Array.isArray(images) ? processUploadedImages(images, host, protocol) : undefined;
+      const normalizedTags = tags !== undefined
+        ? (Array.isArray(tags) ? tags.map((t: any) => String(t).trim()).filter(Boolean) : String(tags).split(',').map((t) => t.trim()).filter(Boolean))
+        : undefined;
+      const prevPolicy = (existingVenue.amenitiesPolicy as any) || {};
+      const updatedVenue = await prisma.venue.update({
+        where: { id },
+        data: {
+          ...(name && { name: String(name).trim() }),
+          ...(description !== undefined && { description: String(description).trim() }),
+          ...(subCategory !== undefined && { subCategory: subCategory ? String(subCategory).trim() : null }),
+          ...(hasNumericInput(pricing) && { price: parseFloat(String(pricing)) }),
+          ...(hasNumericInput(req.body.maxGuests || capacity) && { maxGuests: parseInt(String(req.body.maxGuests || capacity), 10) }),
+          ...(req.body.pricePerPlate !== undefined && { pricePerPlate: hasNumericInput(req.body.pricePerPlate) && Number(req.body.pricePerPlate) > 0 ? parseFloat(String(req.body.pricePerPlate)) : null }),
+          ...(req.body.pricePerPlateVeg !== undefined && { pricePerPlateVeg: hasNumericInput(req.body.pricePerPlateVeg) && Number(req.body.pricePerPlateVeg) > 0 ? parseFloat(String(req.body.pricePerPlateVeg)) : null }),
+          ...(req.body.pricePerPlateNonVeg !== undefined && { pricePerPlateNonVeg: hasNumericInput(req.body.pricePerPlateNonVeg) && Number(req.body.pricePerPlateNonVeg) > 0 ? parseFloat(String(req.body.pricePerPlateNonVeg)) : null }),
+          ...(req.body.baseHallPrice !== undefined && { baseHallPrice: hasNumericInput(req.body.baseHallPrice) ? parseFloat(String(req.body.baseHallPrice)) : 0 }),
+          ...(cleanImages !== undefined && { images: cleanImages }),
+          ...(normalizedTags !== undefined && { tags: normalizedTags }),
+          ...(city && { city: String(city).trim() }),
+          ...(Array.isArray(req.body.supportedCelebrations) && { supportedCelebrations: req.body.supportedCelebrations }),
+          ...(req.body.celebrationPricing !== undefined && { celebrationPricing: req.body.celebrationPricing }),
+          ...(req.body.amenitiesPolicy !== undefined && {
+            amenitiesPolicy: {
+              ...prevPolicy,
+              ...(typeof req.body.amenitiesPolicy === 'object' ? req.body.amenitiesPolicy : {}),
+              ...(location ? { fullAddress: String(location).trim() } : {}),
+            },
+          }),
+          ...(Array.isArray(req.body.addOnServices) && { addOnServices: req.body.addOnServices }),
+          ...(Array.isArray(req.body.customServices) && { customServices: req.body.customServices }),
+          ...(Array.isArray(req.body.packages) && { packages: req.body.packages }),
+          ...(isActive !== undefined && { status: isActive ? 'Active' : 'INACTIVE' }),
+        },
+      });
+      return res.json({ success: true, message: 'Venue updated successfully.', data: updatedVenue });
     }
 
-    const { name, description, category, subCategory, pricing, pricingUnit, capacity, images, documents, features, location, city, isActive, availability } = req.body;
+    const { name, description, category, subCategory, pricing, pricingUnit, capacity, images, documents, features, tags, location, city, isActive, availability } = req.body;
 
-    // Check if core service content changed (requires re-review) vs just toggling availability
-    const hasContentChanges = Boolean(
-      (name && name !== existing.name) ||
-      (description && description !== existing.description) ||
-      (category && category !== existing.category) ||
-      (pricing && parseFloat(pricing) !== existing.pricing) ||
-      (capacity !== undefined && (capacity ? parseInt(capacity) : null) !== existing.capacity) ||
-      (features && Array.isArray(features)) ||
-      (location && location !== existing.location)
-    );
-
-    const targetStatus = hasContentChanges ? 'PENDING_REVIEW' : existing.status;
+    const normalizedTags = tags !== undefined
+      ? (Array.isArray(tags) ? tags.map((t: any) => String(t).trim()).filter(Boolean) : String(tags).split(',').map((t) => t.trim()).filter(Boolean))
+      : undefined;
+    const normalizedFeatures = features !== undefined
+      ? (Array.isArray(features) ? features.map((f: any) => String(f).trim()).filter(Boolean) : String(features).split(',').map((f) => f.trim()).filter(Boolean))
+      : undefined;
+    const cleanImages = images !== undefined && Array.isArray(images) ? processUploadedImages(images, host, protocol) : undefined;
 
     const updated = await prisma.partnerService.update({
       where: { id },
       data: {
         ...(name && { name: String(name).trim() }),
-        ...(description && { description: String(description).trim() }),
-        ...(category && { category }),
+        ...(description !== undefined && { description: String(description).trim() }),
+        ...(category && { category: String(category).trim().toUpperCase() }),
         ...(subCategory !== undefined && { subCategory: subCategory ? String(subCategory).trim() : null }),
-        ...(pricing && { pricing: parseFloat(pricing) }),
+        ...(hasNumericInput(pricing) && { pricing: parseFloat(String(pricing)) }),
         ...(pricingUnit && { pricingUnit }),
-        ...(capacity !== undefined && { capacity: capacity ? parseInt(capacity) : null }),
-        ...(req.body.minGuests !== undefined && { minGuests: parseInt(String(req.body.minGuests)) }),
-        ...(req.body.maxGuests !== undefined && { maxGuests: parseInt(String(req.body.maxGuests)) }),
+        ...(capacity !== undefined && { capacity: hasNumericInput(capacity) ? parseInt(String(capacity), 10) : null }),
+        ...(req.body.minGuests !== undefined && hasNumericInput(req.body.minGuests) && { minGuests: Math.max(1, parseInt(String(req.body.minGuests), 10)) }),
+        ...(req.body.maxGuests !== undefined && hasNumericInput(req.body.maxGuests) && { maxGuests: parseInt(String(req.body.maxGuests), 10) }),
         ...(Array.isArray(req.body.blackoutDates) && { blackoutDates: req.body.blackoutDates }),
         ...(Array.isArray(req.body.slotTimes) && { slotTimes: req.body.slotTimes }),
-        ...(req.body.advanceNoticeHours !== undefined && { advanceNoticeHours: parseInt(String(req.body.advanceNoticeHours)) }),
+        ...(req.body.advanceNoticeHours !== undefined && hasNumericInput(req.body.advanceNoticeHours) && { advanceNoticeHours: parseInt(String(req.body.advanceNoticeHours), 10) }),
         ...(req.body.autoAccept !== undefined && { autoAccept: Boolean(req.body.autoAccept) }),
-        ...(req.body.pricePerPlate !== undefined && { pricePerPlate: req.body.pricePerPlate ? parseFloat(String(req.body.pricePerPlate)) : null }),
-        ...(req.body.baseHallPrice !== undefined && { baseHallPrice: req.body.baseHallPrice ? parseFloat(String(req.body.baseHallPrice)) : null }),
-        ...(req.body.pricePerGuest !== undefined && { pricePerGuest: req.body.pricePerGuest ? parseFloat(String(req.body.pricePerGuest)) : null }),
+        ...(req.body.pricePerPlate !== undefined && {
+          pricePerPlate: hasNumericInput(req.body.pricePerPlate) && Number(req.body.pricePerPlate) > 0
+            ? parseFloat(String(req.body.pricePerPlate))
+            : (hasNumericInput(req.body.pricePerPlateVeg) && Number(req.body.pricePerPlateVeg) > 0 ? parseFloat(String(req.body.pricePerPlateVeg)) : null),
+        }),
+        ...(req.body.pricePerPlateVeg !== undefined && {
+          pricePerPlateVeg: hasNumericInput(req.body.pricePerPlateVeg) && Number(req.body.pricePerPlateVeg) > 0 ? parseFloat(String(req.body.pricePerPlateVeg)) : null,
+        }),
+        ...(req.body.pricePerPlateNonVeg !== undefined && {
+          pricePerPlateNonVeg: hasNumericInput(req.body.pricePerPlateNonVeg) && Number(req.body.pricePerPlateNonVeg) > 0 ? parseFloat(String(req.body.pricePerPlateNonVeg)) : null,
+        }),
+        ...(req.body.baseHallPrice !== undefined && {
+          baseHallPrice: hasNumericInput(req.body.baseHallPrice) ? parseFloat(String(req.body.baseHallPrice)) : null,
+        }),
+        ...(req.body.pricePerGuest !== undefined && {
+          pricePerGuest: hasNumericInput(req.body.pricePerGuest) ? parseFloat(String(req.body.pricePerGuest)) : null,
+        }),
         ...(req.body.cancellationPolicy && { cancellationPolicy: req.body.cancellationPolicy }),
-        ...(images && { images }),
+        ...(cleanImages !== undefined && { images: cleanImages }),
         ...(documents && { documents }),
-        ...(features && { features }),
+        ...(normalizedFeatures !== undefined && { features: normalizedFeatures }),
+        ...(normalizedTags !== undefined && { tags: normalizedTags }),
         ...(location && { location: String(location).trim() }),
         ...(city && { city: String(city).trim() }),
         ...(req.body.mapUrl !== undefined && { mapUrl: req.body.mapUrl ? String(req.body.mapUrl).trim() : null }),
-        ...(req.body.latitude !== undefined && { latitude: req.body.latitude ? parseFloat(String(req.body.latitude)) : null }),
-        ...(req.body.longitude !== undefined && { longitude: req.body.longitude ? parseFloat(String(req.body.longitude)) : null }),
+        ...(req.body.latitude !== undefined && { latitude: hasNumericInput(req.body.latitude) ? parseFloat(String(req.body.latitude)) : null }),
+        ...(req.body.longitude !== undefined && { longitude: hasNumericInput(req.body.longitude) ? parseFloat(String(req.body.longitude)) : null }),
         ...(Array.isArray(req.body.supportedCelebrations) && { supportedCelebrations: req.body.supportedCelebrations }),
         ...(req.body.celebrationPricing !== undefined && { celebrationPricing: req.body.celebrationPricing }),
         ...(req.body.amenitiesPolicy !== undefined && { amenitiesPolicy: req.body.amenitiesPolicy }),
         ...(Array.isArray(req.body.addOnServices) && { addOnServices: req.body.addOnServices }),
+        ...(Array.isArray(req.body.customServices) && { customServices: req.body.customServices }),
         ...(Array.isArray(req.body.packages) && { packages: req.body.packages }),
-        ...(isActive !== undefined && { isActive }),
+        ...(isActive !== undefined && { isActive: Boolean(isActive) }),
         ...(availability && { availability: String(availability).toUpperCase() }),
-        status: targetStatus,
+        status: existing.status === 'REJECTED' || existing.status === 'SUSPENDED' ? existing.status : 'APPROVED',
       },
     });
 
-    if (hasContentChanges) {
-      logAdminActivity(
-        'PARTNER_SERVICE_UPDATED',
-        `Service Edited: ${updated.name}`,
-        `Partner submitted updates for "${updated.name}". Requires admin quality review.`,
-        { serviceId: updated.id, partnerId: req.user!.id },
-        'INFO'
-      ).catch(() => {});
-    }
+    logAdminActivity(
+      'PARTNER_SERVICE_UPDATED',
+      `Service Edited: ${updated.name}`,
+      `Partner submitted updates for "${updated.name}".`,
+      { serviceId: updated.id, partnerId: req.user!.id },
+      'INFO'
+    ).catch(() => {});
 
     return res.json({ success: true, message: 'Service updated successfully.', data: updated });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Update service error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to update service.' });
+    return sendSafeError(res, error, 'Failed to update service.');
   }
 };
 
@@ -945,15 +1159,23 @@ export const deletePartnerService = async (req: Request, res: Response) => {
       where: { id, partnerId: req.user!.id },
     });
 
-    if (!existing) {
-      return res.status(404).json({ success: false, error: 'Service not found.' });
+    if (existing) {
+      await prisma.partnerService.delete({ where: { id } });
+      return res.json({ success: true, message: 'Service deleted.' });
     }
 
-    await prisma.partnerService.delete({ where: { id } });
-    return res.json({ success: true, message: 'Service deleted.' });
-  } catch (error: any) {
+    const existingVenue = await prisma.venue.findFirst({
+      where: { id, partnerId: req.user!.id },
+    });
+    if (existingVenue) {
+      await prisma.venue.delete({ where: { id } });
+      return res.json({ success: true, message: 'Venue deleted.' });
+    }
+
+    return res.status(404).json({ success: false, error: 'Service not found.' });
+  } catch (error) {
     console.error('Delete service error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to delete service.' });
+    return sendSafeError(res, error, 'Failed to delete service.');
   }
 };
 
@@ -986,7 +1208,7 @@ export const getPartnerBookings = async (req: Request, res: Response) => {
       prisma.booking.findMany({
         where,
         include: {
-          user: { select: { name: true, email: true, phone: true } },
+          user: { select: { name: true } },
           venue: { select: { name: true, city: true, price: true } },
           payments: true,
         },
@@ -994,7 +1216,7 @@ export const getPartnerBookings = async (req: Request, res: Response) => {
         skip,
         take: parseInt(limit),
       }),
-      (prisma as any).customSectionBooking.findMany({
+      prisma.customSectionBooking.findMany({
         where: {
           OR: [
             { partnerId },
@@ -1018,68 +1240,121 @@ export const getPartnerBookings = async (req: Request, res: Response) => {
       prisma.booking.count({ where }),
     ]);
 
-    const formattedVenue = bookings.map((b: any) => ({
-      id: b.id,
-      ticketId: b.ticketId || b.id,
-      ticketCode: b.ticketId || b.id,
-      date: b.date,
-      bookingDate: b.date,
-      bookingTime: b.bookingTime || null,
-      bookingDays: b.bookingDays || 1,
-      guestCount: b.guestCount || 0,
-      platesCount: b.platesCount || 0,
-      vegPlatesCount: (b as any).vegPlatesCount || 0,
-      nonVegPlatesCount: (b as any).nonVegPlatesCount || 0,
-      celebrationType: (b as any).celebrationType || null,
-      checkInOtp: b.checkInOtp || null,
-      completionOtp: (b as any).completionOtp || null,
-      checkInStatus: b.checkInStatus || 'PENDING',
-      checkedInAt: b.checkedInAt || null,
-      createdAt: b.createdAt,
-      totalAmount: b.totalAmount,
-      baseAmount: b.baseAmount,
-      status: b.status,
-      paymentStatus: b.paymentStatus,
-      customerName: b.user?.name || 'Customer',
-      customerEmail: b.user?.email || 'N/A',
-      customerPhone: b.user?.phone || 'N/A',
-      listing: { name: b.venue?.name || b.referralCodeUsed || 'Celebration Service' },
-      serviceName: b.venue?.name || b.referralCodeUsed || 'Celebration Service',
-      venue: b.venue,
-      user: b.user,
-      payments: b.payments,
-    }));
+    const serviceIds = Array.from(new Set(bookings.map((b) => b.serviceId).filter(Boolean) as string[]));
+    const serviceMap = new Map<string, { name: string; city: string; cancellationPolicy: string }>();
+    if (serviceIds.length > 0) {
+      const svcs = await prisma.partnerService.findMany({
+        where: { id: { in: serviceIds } },
+        select: { id: true, name: true, city: true, cancellationPolicy: true },
+      });
+      svcs.forEach((s) => serviceMap.set(s.id, { name: s.name, city: s.city, cancellationPolicy: s.cancellationPolicy }));
+    }
 
-    const formattedSection = (sectionBookings || []).map((sb: any) => ({
-      id: sb.id,
-      ticketId: sb.ticketCode || sb.id,
-      ticketCode: sb.ticketCode || sb.id,
-      bookingDate: sb.bookingDate,
-      bookingTime: sb.bookingTime || null,
-      bookingDays: sb.bookingDays || 1,
-      guestCount: sb.guestCount || 0,
-      platesCount: sb.platesCount || 0,
-      vegPlatesCount: (sb as any).vegPlatesCount || 0,
-      nonVegPlatesCount: (sb as any).nonVegPlatesCount || 0,
-      celebrationType: (sb as any).celebrationType || null,
-      checkInOtp: sb.checkInOtp || null,
-      completionOtp: (sb as any).completionOtp || null,
-      checkInStatus: sb.checkInStatus || 'PENDING',
-      checkedInAt: sb.checkedInAt || null,
-      createdAt: sb.createdAt,
-      totalAmount: sb.totalAmount,
-      baseAmount: sb.totalAmount,
-      status: sb.status || 'CONFIRMED',
-      paymentStatus: sb.paymentStatus || 'PAID',
-      customerName: sb.userName || 'Customer',
-      customerEmail: sb.userEmail || 'N/A',
-      customerPhone: sb.userPhone || 'N/A',
-      listing: { name: sb.item?.title || 'Celebration Booking' },
-      serviceName: sb.item?.title || 'Celebration Booking',
-      venue: { name: sb.item?.title, city: sb.item?.location },
-      user: { name: sb.userName, phone: sb.userPhone, email: sb.userEmail },
-      payments: [{ status: sb.paymentStatus || 'PAID', amount: sb.totalAmount }],
-    }));
+    const formattedVenue = bookings.map((b: any) => {
+      const svc = b.serviceId ? serviceMap.get(b.serviceId) : null;
+      const serviceName = b.venue?.name || svc?.name || 'Celebration Service';
+      const grossEventValue = Number(b.baseAmount || b.fullAmount || b.totalAmount || 0);
+      const commissionFee = roundCurrency((grossEventValue * PARTNER_COMMISSION_PERCENT) / 100);
+      const netPartnerPayout = roundCurrency(Math.max(0, grossEventValue - commissionFee));
+
+      return {
+        id: b.id,
+        ticketId: b.ticketId || b.id,
+        ticketCode: b.ticketId || b.id,
+        date: b.date,
+        bookingDate: b.date,
+        bookingTime: b.bookingTime || null,
+        bookingDays: b.bookingDays || 1,
+        bookingOption: b.bookingOption || (b.platesCount > 0 ? 'PER_PLATE' : b.venueId ? 'FULL_VENUE' : 'DEFAULT'),
+        hallIncluded: Boolean(b.hallIncluded),
+        guestCount: b.guestCount || 0,
+        platesCount: b.platesCount || 0,
+        vegPlatesCount: b.vegPlatesCount || 0,
+        nonVegPlatesCount: b.nonVegPlatesCount || 0,
+        menuType: b.menuType || 'VEG',
+        celebrationType: b.celebrationType || null,
+        selectedAddOns: b.selectedAddOns || [],
+        checkInStatus: b.checkInStatus || 'PENDING',
+        checkedInAt: b.checkedInAt || null,
+        createdAt: b.createdAt,
+        baseAmount: b.baseAmount,
+        fullAmount: b.fullAmount || grossEventValue,
+        totalAmount: b.totalAmount,
+        paymentMode: b.paymentMode || 'FULL',
+        balanceDue: b.balanceDue || 0,
+        platformFee: b.platformFee || 0,
+        taxAmount: b.taxAmount || 0,
+        discountAmount: b.discountAmount || 0,
+        walletDeducted: b.walletDeducted || 0,
+        partnerCommissionPercent: PARTNER_COMMISSION_PERCENT,
+        commissionFee,
+        netPartnerPayout,
+        cancellationPolicy: svc?.cancellationPolicy || 'FLEXIBLE',
+        status: b.status,
+        paymentStatus: b.paymentStatus,
+        notes: b.notes || null,
+        customerName: b.user?.name || 'Customer',
+        customerEmail: 'Protected (Admin View Only)',
+        customerPhone: 'Protected (Admin View Only)',
+        listing: { name: serviceName },
+        serviceName,
+        venue: b.venue || (svc ? { name: svc.name, city: svc.city } : null),
+        user: { name: b.user?.name || 'Customer' },
+        payments: b.payments,
+      };
+    });
+
+    const formattedSection = (sectionBookings || []).map((sb: any) => {
+      const grossEventValue = Number(sb.baseAmount || sb.fullAmount || sb.totalAmount || 0);
+      const commissionFee = roundCurrency((grossEventValue * PARTNER_COMMISSION_PERCENT) / 100);
+      const netPartnerPayout = roundCurrency(Math.max(0, grossEventValue - commissionFee));
+
+      return {
+        id: sb.id,
+        ticketId: sb.ticketCode || sb.id,
+        ticketCode: sb.ticketCode || sb.id,
+        bookingDate: sb.bookingDate,
+        date: sb.bookingDate,
+        bookingTime: sb.bookingTime || null,
+        bookingDays: sb.bookingDays || 1,
+        bookingOption: sb.bookingOption || (sb.platesCount > 0 ? 'PER_PLATE' : 'DEFAULT'),
+        hallIncluded: Boolean(sb.hallIncluded),
+        guestCount: sb.guestCount || 0,
+        platesCount: sb.platesCount || 0,
+        vegPlatesCount: sb.vegPlatesCount || 0,
+        nonVegPlatesCount: sb.nonVegPlatesCount || 0,
+        menuType: sb.menuType || 'VEG',
+        celebrationType: sb.celebrationType || null,
+        selectedAddOns: sb.selectedAddOns || [],
+        checkInStatus: sb.checkInStatus || 'PENDING',
+        checkedInAt: sb.checkedInAt || null,
+        createdAt: sb.createdAt,
+        baseAmount: sb.baseAmount || grossEventValue,
+        fullAmount: sb.fullAmount || grossEventValue,
+        totalAmount: sb.totalAmount,
+        paymentMode: sb.paymentMode || 'FULL',
+        balanceDue: sb.balanceDue || 0,
+        platformFee: sb.platformFee || 0,
+        taxAmount: sb.taxAmount || 0,
+        discountAmount: sb.discountAmount || 0,
+        walletDeducted: sb.walletDeducted || 0,
+        partnerCommissionPercent: PARTNER_COMMISSION_PERCENT,
+        commissionFee,
+        netPartnerPayout,
+        cancellationPolicy: 'FLEXIBLE',
+        status: sb.status || 'CONFIRMED',
+        paymentStatus: sb.paymentStatus || 'PAID',
+        notes: sb.notes || null,
+        customerName: sb.userName || 'Customer',
+        customerEmail: 'Protected (Admin View Only)',
+        customerPhone: 'Protected (Admin View Only)',
+        listing: { name: sb.item?.title || 'Celebration Booking' },
+        serviceName: sb.item?.title || 'Celebration Booking',
+        venue: { name: sb.item?.title, city: sb.item?.location },
+        user: { name: sb.userName || 'Customer' },
+        payments: [{ status: sb.paymentStatus || 'PAID', amount: sb.totalAmount }],
+      };
+    });
 
     const combined = [...formattedVenue, ...formattedSection].sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
@@ -1096,9 +1371,9 @@ export const getPartnerBookings = async (req: Request, res: Response) => {
         totalPages: Math.ceil((total + formattedSection.length) / parseInt(limit)),
       },
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Get partner bookings error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to fetch bookings.' });
+    return sendSafeError(res, error, 'Failed to fetch bookings.');
   }
 };
 
@@ -1108,57 +1383,91 @@ export const getPartnerBookings = async (req: Request, res: Response) => {
 export const getPartnerBookingDetail = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
+    const partnerId = req.user!.id;
     const booking = await prisma.booking.findFirst({
       where: {
         id,
         OR: [
-          { partnerId: req.user!.id },
-          { venue: { partnerId: req.user!.id } },
+          { partnerId },
+          { venue: { partnerId } },
         ],
       },
       include: {
-        user: { select: { name: true, email: true, phone: true } },
+        user: { select: { name: true } },
         venue: { select: { name: true, city: true } },
         payments: true,
       },
     });
 
     if (!booking) {
-      const sectionBooking = await (prisma as any).customSectionBooking.findUnique({
-        where: { id },
+      const sectionBooking = await prisma.customSectionBooking.findFirst({
+        where: {
+          id,
+          OR: [{ partnerId }, { item: { partnerId } }],
+        },
         include: { item: true },
       });
       if (sectionBooking) {
+        const sanitizedSb = { ...sectionBooking } as any;
+        delete sanitizedSb.checkInOtp;
+        delete sanitizedSb.completionOtp;
+        const grossValue = Number(sanitizedSb.baseAmount || sanitizedSb.fullAmount || sanitizedSb.totalAmount || 0);
+        const commissionFee = roundCurrency((grossValue * PARTNER_COMMISSION_PERCENT) / 100);
         return res.json({
           success: true,
           data: {
-            ...sectionBooking,
-            date: sectionBooking.bookingDate,
-            ticketId: sectionBooking.ticketCode || sectionBooking.id,
-            serviceName: sectionBooking.item?.title || 'Celebration Booking',
-            listing: { name: sectionBooking.item?.title || 'Celebration Booking' },
-            venue: { name: sectionBooking.item?.title, city: sectionBooking.item?.location },
-            user: { name: sectionBooking.userName, phone: sectionBooking.userPhone, email: sectionBooking.userEmail },
-            customerName: sectionBooking.userName,
-            customerPhone: sectionBooking.userPhone,
-            customerEmail: sectionBooking.userEmail,
+            ...sanitizedSb,
+            date: sanitizedSb.bookingDate,
+            ticketId: sanitizedSb.ticketCode || sanitizedSb.id,
+            serviceName: sanitizedSb.item?.title || 'Celebration Booking',
+            listing: { name: sanitizedSb.item?.title || 'Celebration Booking' },
+            venue: { name: sanitizedSb.item?.title, city: sanitizedSb.item?.location },
+            user: { name: sanitizedSb.userName || 'Customer' },
+            customerName: sanitizedSb.userName || 'Customer',
+            customerPhone: 'Protected (Admin View Only)',
+            customerEmail: 'Protected (Admin View Only)',
+            partnerCommissionPercent: PARTNER_COMMISSION_PERCENT,
+            commissionFee,
+            netPartnerPayout: roundCurrency(Math.max(0, grossValue - commissionFee)),
           },
         });
       }
       return res.status(404).json({ success: false, error: 'Booking not found.' });
     }
 
+    const svc = booking.serviceId
+      ? await prisma.partnerService.findUnique({
+          where: { id: booking.serviceId },
+          select: { name: true, city: true, cancellationPolicy: true },
+        })
+      : null;
+
+    const sanitizedBkg = { ...booking } as any;
+    delete sanitizedBkg.checkInOtp;
+    delete sanitizedBkg.completionOtp;
+    const serviceName = booking.venue?.name || svc?.name || 'Celebration Service';
+    const grossValue = Number(sanitizedBkg.baseAmount || sanitizedBkg.fullAmount || sanitizedBkg.totalAmount || 0);
+    const commissionFee = roundCurrency((grossValue * PARTNER_COMMISSION_PERCENT) / 100);
+
     return res.json({
       success: true,
       data: {
-        ...booking,
-        serviceName: booking.venue?.name || (booking as any).referralCodeUsed || 'Celebration Service',
-        listing: { name: booking.venue?.name || (booking as any).referralCodeUsed || 'Celebration Service' },
+        ...sanitizedBkg,
+        serviceName,
+        listing: { name: serviceName },
+        user: { name: booking.user?.name || 'Customer' },
+        customerName: booking.user?.name || 'Customer',
+        customerPhone: 'Protected (Admin View Only)',
+        customerEmail: 'Protected (Admin View Only)',
+        cancellationPolicy: svc?.cancellationPolicy || 'FLEXIBLE',
+        partnerCommissionPercent: PARTNER_COMMISSION_PERCENT,
+        commissionFee,
+        netPartnerPayout: roundCurrency(Math.max(0, grossValue - commissionFee)),
       },
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Get booking detail error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to fetch booking.' });
+    return sendSafeError(res, error, 'Failed to fetch booking.');
   }
 };
 
@@ -1168,7 +1477,8 @@ export const getPartnerBookingDetail = async (req: Request, res: Response) => {
 export const updateBookingStatus = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
-    const { status, otp, qrCode } = req.body;
+    const status = String(req.body?.status || '').trim().toUpperCase();
+    const { otp, qrCode, reason } = req.body;
     const validStatuses = ['CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'CANCELLED'];
 
     if (!status || !validStatuses.includes(status)) {
@@ -1180,196 +1490,362 @@ export const updateBookingStatus = async (req: Request, res: Response) => {
 
     const enteredOtp = otp ? String(otp).trim() : null;
     const enteredQr = qrCode ? String(qrCode).trim() : null;
+    const callerPartnerId = req.user!.id;
 
     const booking = await prisma.booking.findFirst({
-      where: { id, partnerId: req.user!.id },
+      where: {
+        id,
+        OR: [{ partnerId: callerPartnerId }, { venue: { partnerId: callerPartnerId } }],
+      },
       include: {
         venue: { select: { name: true } },
         partner: { select: { businessName: true, name: true } },
-        user: { select: { id: true, name: true, phone: true } },
+        user: { select: { id: true, name: true } },
       },
     });
 
     if (!booking) {
-      const sectionBooking = await (prisma as any).customSectionBooking.findUnique({
-        where: { id },
+      const sectionBooking = await prisma.customSectionBooking.findFirst({
+        where: {
+          id,
+          OR: [{ partnerId: callerPartnerId }, { item: { partnerId: callerPartnerId } }],
+        },
         include: { item: true },
       });
-      if (sectionBooking) {
-        // Validate OTP if checking in or completing
-        if (status === 'CHECKED_IN' && sectionBooking.checkInOtp && enteredOtp) {
-          if (enteredOtp !== sectionBooking.checkInOtp && (!enteredQr || enteredQr !== sectionBooking.ticketCode)) {
-            return res.status(400).json({
-              success: false,
-              error: 'Invalid 4-digit check-in OTP. Please verify with the customer pass.',
-            });
+      if (!sectionBooking) {
+        return res.status(404).json({ success: false, error: 'Booking not found.' });
+      }
+
+      if (status === 'CHECKED_IN' && sectionBooking.checkInOtp) {
+        const qrOk = enteredQr && enteredQr === sectionBooking.ticketCode;
+        if (!enteredOtp && !qrOk) {
+          return res.status(400).json({ success: false, error: '4-digit Check-In OTP or valid Pass QR is required.' });
+        }
+        if (enteredOtp && enteredOtp !== sectionBooking.checkInOtp && !qrOk) {
+          return res.status(400).json({ success: false, error: 'Invalid 4-digit check-in OTP.' });
+        }
+      }
+
+      if (status === 'COMPLETED') {
+        const expectedCompOtp = sectionBooking.completionOtp || sectionBooking.checkInOtp;
+        if (expectedCompOtp) {
+          const qrOk = enteredQr && enteredQr === sectionBooking.ticketCode;
+          if (!enteredOtp && !qrOk) {
+            return res.status(400).json({ success: false, error: 'Please ask customer for their 4-digit Completion OTP.' });
+          }
+          if (enteredOtp && enteredOtp !== expectedCompOtp && !qrOk) {
+            return res.status(400).json({ success: false, error: 'Invalid 4-digit completion OTP.' });
           }
         }
+        const grossValue = Number(sectionBooking.baseAmount || sectionBooking.fullAmount || sectionBooking.totalAmount || 0);
+        const commissionFee = roundCurrency((grossValue * PARTNER_COMMISSION_PERCENT) / 100);
+        const netPayout = Math.max(1, roundCurrency(grossValue - commissionFee));
+        const targetPId = sectionBooking.partnerId || sectionBooking.item?.partnerId || callerPartnerId;
 
-        if (status === 'COMPLETED' && (sectionBooking.completionOtp || sectionBooking.checkInOtp) && enteredOtp) {
-          const matchCompletion = enteredOtp === sectionBooking.completionOtp || enteredOtp === sectionBooking.checkInOtp;
-          if (!matchCompletion && (!enteredQr || enteredQr !== sectionBooking.ticketCode)) {
-            return res.status(400).json({
-              success: false,
-              error: 'Invalid 4-digit completion OTP. Please verify with the customer pass.',
+        const completedSb = await prisma.$transaction(async (tx) => {
+          const up = await tx.customSectionBooking.update({
+            where: { id: sectionBooking.id },
+            data: { status: 'COMPLETED', checkInStatus: 'COMPLETED', isCompleted: true, completedAt: new Date() },
+          });
+          if (!sectionBooking.isCompleted && targetPId) {
+            const pUp = await tx.partner.update({
+              where: { id: targetPId },
+              data: { walletBalance: { increment: netPayout } },
+              select: { walletBalance: true },
+            });
+            await tx.payout.create({
+              data: { partnerId: targetPId, sectionBookingId: sectionBooking.id, grossAmount: grossValue, commissionFee, amount: netPayout, status: 'PENDING', referenceId: sectionBooking.id },
+            });
+            await tx.walletTransaction.create({
+              data: { partnerId: targetPId, type: 'CREDIT', amount: netPayout, balanceAfter: pUp.walletBalance, reason: `Completed reservation #${sectionBooking.ticketCode}`, referenceId: sectionBooking.id },
             });
           }
-        }
-
-        const effectiveStatus = status;
-        const updatedSection = await (prisma as any).customSectionBooking.update({
-          where: { id },
-          data: {
-            status: effectiveStatus,
-            checkInStatus: status === 'CHECKED_IN' ? 'CHECKED_IN' : status === 'COMPLETED' ? 'COMPLETED' : sectionBooking.checkInStatus,
-            checkedInAt: (status === 'CHECKED_IN' || status === 'COMPLETED') ? new Date() : sectionBooking.checkedInAt,
-          },
+          return up;
         });
 
-        // Notify Customer of Status Change on Custom Section Booking
-        if (sectionBooking.userId) {
-          const notifTitle =
-            status === 'CONFIRMED'
-              ? '🎉 Celebration Booking Confirmed!'
-              : status === 'CHECKED_IN'
-              ? '✅ Guest Arrival Checked In'
-              : status === 'COMPLETED'
-              ? '✨ Celebration Service Completed'
-              : '⚠️ Booking Cancelled by Partner';
-          const notifMsg =
-            status === 'CONFIRMED'
-              ? `Your booking for "${sectionBooking.item?.title || 'Celebration'}" has been accepted and confirmed. Ticket ID: ${sectionBooking.ticketCode}.`
-              : status === 'CHECKED_IN'
-              ? `Your arrival has been verified for "${sectionBooking.item?.title || 'Celebration'}". Check-in confirmed!`
-              : status === 'COMPLETED'
-              ? `Your celebration service for "${sectionBooking.item?.title || 'Celebration'}" was successfully completed. Thank you for choosing HappyLokam!`
-              : `Your booking for "${sectionBooking.item?.title || 'Celebration'}" was cancelled by the partner. Any eligible refund will be credited to your wallet.`;
+        const safeOut = { ...completedSb } as any;
+        delete safeOut.checkInOtp;
+        delete safeOut.completionOtp;
+        return res.json({ success: true, message: 'Reservation completed and payout unlocked!', data: safeOut, payoutAmount: netPayout });
+      }
 
-          prisma.notification.create({
+      if (status === 'CANCELLED') {
+        const isPaid = sectionBooking.paymentStatus === 'PAID' || sectionBooking.paymentStatus === 'CAPTURED' || sectionBooking.status === 'CONFIRMED';
+        const refundCalc = isPaid
+          ? calculateCancellationRefund({
+              paidAmount: Number(sectionBooking.totalAmount || 0),
+              walletUsed: Number(sectionBooking.walletDeducted || 0),
+              eventDate: sectionBooking.bookingDate,
+              cancelledBy: 'PARTNER',
+            })
+          : { refundPercent: 0, refundAmount: 0 };
+
+        const cancelledSb = await prisma.$transaction(async (tx) => {
+          const up = await tx.customSectionBooking.update({
+            where: { id: sectionBooking.id },
             data: {
-              title: notifTitle,
-              message: notifMsg,
-              targetRole: 'USER',
-              type: 'BOOKING',
+              status: 'CANCELLED',
+              paymentStatus: refundCalc.refundAmount > 0 ? 'REFUNDED' : sectionBooking.paymentStatus,
+              refundedAmount: refundCalc.refundAmount,
+              cancellationReason: reason ? String(reason).trim() : 'Cancelled by Partner',
+              cancelledAt: new Date(),
+              lockedUntil: null,
             },
-          }).then(async (notif: any) => {
-            await prisma.userNotification.create({
-              data: { userId: sectionBooking.userId, notificationId: notif.id, isRead: false },
-            }).catch(() => {});
-          }).catch(() => {});
+          });
+          if (isPaid && sectionBooking.itemId) {
+            const it = await tx.customSectionItem.findUnique({ where: { id: sectionBooking.itemId }, select: { bookedSlots: true } });
+            if (it && it.bookedSlots > 0) {
+              await tx.customSectionItem.update({
+                where: { id: sectionBooking.itemId },
+                data: { bookedSlots: Math.max(0, it.bookedSlots - Math.max(1, sectionBooking.quantity || 1)) },
+              });
+            }
+          }
+          if (refundCalc.refundAmount > 0 && sectionBooking.userId) {
+            const u = await tx.user.update({
+              where: { id: sectionBooking.userId },
+              data: { walletBalance: { increment: refundCalc.refundAmount } },
+              select: { walletBalance: true },
+            });
+            await tx.walletTransaction.create({
+              data: {
+                userId: sectionBooking.userId,
+                type: 'CREDIT',
+                amount: refundCalc.refundAmount,
+                balanceAfter: u.walletBalance,
+                reason: `Partner cancellation 100% refund for #${sectionBooking.ticketCode}`,
+                referenceId: sectionBooking.id,
+              },
+            });
+          }
+          return up;
+        });
+
+        const safeCancelled = { ...cancelledSb } as any;
+        delete safeCancelled.checkInOtp;
+        delete safeCancelled.completionOtp;
+        return res.json({ success: true, message: 'Reservation cancelled & customer refunded.', data: safeCancelled });
+      }
+
+      const updatedSection = await prisma.customSectionBooking.update({
+        where: { id },
+        data: {
+          status,
+          checkInStatus: status === 'CHECKED_IN' ? 'CHECKED_IN' : sectionBooking.checkInStatus,
+          checkedInAt: status === 'CHECKED_IN' ? new Date() : sectionBooking.checkedInAt,
+        },
+      });
+      const safeOut = { ...updatedSection } as any;
+      delete safeOut.checkInOtp;
+      delete safeOut.completionOtp;
+      return res.json({ success: true, message: `Reservation ${status.toLowerCase()} successfully.`, data: safeOut });
+    }
+
+    // Standard Venue / PartnerService Booking
+    if (status === 'CHECKED_IN' && booking.checkInOtp) {
+      const qrOk = enteredQr && (enteredQr === booking.ticketId || enteredQr === booking.id);
+      if (!enteredOtp && !qrOk) {
+        return res.status(400).json({ success: false, error: 'Please ask customer for the 4-digit Check-In OTP.' });
+      }
+      if (enteredOtp && enteredOtp !== booking.checkInOtp && !qrOk) {
+        return res.status(400).json({ success: false, error: 'Invalid 4-digit check-in OTP.' });
+      }
+    }
+
+    if (status === 'COMPLETED') {
+      if (booking.completionOtp) {
+        if (!enteredOtp) {
+          return res.status(400).json({ success: false, error: 'Customer 4-digit Completion OTP is required to complete booking and unlock payout.' });
         }
+        if (enteredOtp !== booking.completionOtp) {
+          return res.status(400).json({ success: false, error: 'Invalid 4-digit completion OTP.' });
+        }
+      }
+      if (booking.isCompleted || booking.status === 'COMPLETED') {
+        return res.status(400).json({ success: false, error: 'Booking is already completed.' });
+      }
+      const grossValue = Number(booking.baseAmount || booking.fullAmount || booking.totalAmount || 0);
+      const commissionFee = roundCurrency((grossValue * PARTNER_COMMISSION_PERCENT) / 100);
+      const netPayout = Math.max(1, roundCurrency(grossValue - commissionFee));
 
-        // Universal Admin Activity Alert
-        logAdminActivity(
-          'PARTNER_SECTION_BOOKING_UPDATE',
-          `Partner Updated Section Booking: ${status}`,
-          `Partner marked celebration booking #${sectionBooking.ticketCode} for ${sectionBooking.userName} as ${status}. Total: ₹${sectionBooking.totalAmount}`,
-          { bookingId: updatedSection.id, partnerId: req.user!.id, status, totalAmount: sectionBooking.totalAmount },
-          status === 'CANCELLED' ? 'WARNING' : 'INFO'
-        ).catch(() => {});
+      const completedBkg = await prisma.$transaction(async (tx) => {
+        const up = await tx.booking.update({
+          where: { id: booking.id },
+          data: { status: 'COMPLETED', checkInStatus: 'COMPLETED', isCompleted: true, completedAt: new Date() },
+        });
+        const pUp = await tx.partner.update({
+          where: { id: booking.partnerId },
+          data: { walletBalance: { increment: netPayout } },
+          select: { walletBalance: true },
+        });
+        await tx.payout.create({
+          data: { partnerId: booking.partnerId, bookingId: booking.id, grossAmount: grossValue, commissionFee, amount: netPayout, status: 'PENDING', referenceId: booking.id },
+        });
+        await tx.walletTransaction.create({
+          data: { partnerId: booking.partnerId, type: 'CREDIT', amount: netPayout, balanceAfter: pUp.walletBalance, reason: `Completed booking #${booking.ticketId || booking.id} payout`, referenceId: booking.id },
+        });
+        await tx.financialLedger.create({
+          data: { type: 'CREDIT', entityId: booking.id, entityType: 'BOOKING', amount: netPayout, description: `Completion payout unlocked for ${booking.ticketId || booking.id}` },
+        });
+        return up;
+      });
+      const safeOut = { ...completedBkg } as any;
+      delete safeOut.checkInOtp;
+      delete safeOut.completionOtp;
+      return res.json({ success: true, message: 'Celebration completed and payout unlocked!', data: safeOut, payoutAmount: netPayout });
+    }
 
-        return res.json({
-          success: true,
-          message: `Reservation ${status.toLowerCase()} successfully.`,
+    if (status === 'CANCELLED') {
+      const isPaid = booking.paymentStatus === 'CAPTURED' || booking.paymentStatus === 'PAID' || booking.status === 'CONFIRMED';
+      const refundCalc = isPaid
+        ? calculateCancellationRefund({
+            paidAmount: Number(booking.totalAmount || 0),
+            walletUsed: Number(booking.walletDeducted || 0),
+            eventDate: booking.date,
+            cancelledBy: 'PARTNER',
+          })
+        : { refundPercent: 0, refundAmount: 0 };
+
+      const cancelledBkg = await prisma.$transaction(async (tx) => {
+        const up = await tx.booking.update({
+          where: { id: booking.id },
           data: {
-            ...updatedSection,
-            ticketId: updatedSection.ticketCode,
-            serviceName: sectionBooking.item?.title || 'Celebration Booking',
+            status: 'CANCELLED',
+            paymentStatus: refundCalc.refundAmount > 0 ? 'REFUNDED' : booking.paymentStatus,
+            refundedAmount: refundCalc.refundAmount,
+            cancellationReason: reason ? String(reason).trim() : 'Cancelled by Partner',
+            cancelledBy: 'PARTNER',
+            cancelledAt: new Date(),
+            lockedUntil: null,
           },
         });
-      }
-      return res.status(404).json({ success: false, error: 'Booking not found.' });
+        if (refundCalc.refundAmount > 0 && booking.userId) {
+          const u = await tx.user.update({
+            where: { id: booking.userId },
+            data: { walletBalance: { increment: refundCalc.refundAmount } },
+            select: { walletBalance: true },
+          });
+          await tx.walletTransaction.create({
+            data: {
+              userId: booking.userId,
+              type: 'CREDIT',
+              amount: refundCalc.refundAmount,
+              balanceAfter: u.walletBalance,
+              reason: `Partner cancellation 100% refund for #${booking.ticketId || booking.id}`,
+              referenceId: booking.id,
+            },
+          });
+        }
+        return up;
+      });
+
+      const safeCancelled = { ...cancelledBkg } as any;
+      delete safeCancelled.checkInOtp;
+      delete safeCancelled.completionOtp;
+      return res.json({ success: true, message: 'Booking cancelled and customer refunded.', data: safeCancelled });
     }
 
-    // Validate OTP for venue/partner service booking if checking in or completing
-    if (status === 'CHECKED_IN' && (booking as any).checkInOtp && enteredOtp) {
-      if (enteredOtp !== (booking as any).checkInOtp && (!enteredQr || (enteredQr !== booking.ticketId && enteredQr !== booking.id))) {
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid 4-digit check-in OTP. Please verify with the customer pass.',
-        });
-      }
-    }
-
-    if (status === 'COMPLETED' && ((booking as any).completionOtp || (booking as any).checkInOtp) && enteredOtp) {
-      const matchComp = enteredOtp === (booking as any).completionOtp || enteredOtp === (booking as any).checkInOtp;
-      if (!matchComp && (!enteredQr || (enteredQr !== booking.ticketId && enteredQr !== booking.id))) {
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid 4-digit completion OTP. Please verify with the customer pass.',
-        });
-      }
-    }
-
-    const effectiveStatus = status;
     const updated = await prisma.booking.update({
       where: { id },
       data: {
-        status: effectiveStatus,
-        checkInStatus: status === 'CHECKED_IN' ? 'CHECKED_IN' : status === 'COMPLETED' ? 'COMPLETED' : (booking as any).checkInStatus,
-        checkedInAt: (status === 'CHECKED_IN' || status === 'COMPLETED') ? new Date() : (booking as any).checkedInAt,
+        status,
+        checkInStatus: status === 'CHECKED_IN' ? 'CHECKED_IN' : booking.checkInStatus,
+        checkedInAt: status === 'CHECKED_IN' ? new Date() : booking.checkedInAt,
       },
     });
 
-    // Log event with proper event type
     await prisma.bookingEvent.create({
       data: {
         bookingId: updated.id,
-        eventType: status === 'CONFIRMED' ? 'CONFIRMED' : status === 'CHECKED_IN' ? 'CHECKED_IN' : status === 'COMPLETED' ? 'COMPLETED' : 'CANCELLED',
+        eventType: status === 'CONFIRMED' ? 'CONFIRMED' : 'CHECKED_IN',
         description: `Partner updated status to ${status}`,
       },
     }).catch(() => {});
 
-    // Notify Customer of Status Change
     if (booking.userId) {
-      const notifTitle =
-        status === 'CONFIRMED'
-          ? '🎉 Booking Confirmed by Partner!'
-          : status === 'CHECKED_IN'
-          ? '✅ Guest Arrival Checked In'
-          : status === 'COMPLETED'
-          ? '✨ Celebration Service Completed'
-          : '⚠️ Booking Cancelled by Partner';
+      const notifTitle = status === 'CONFIRMED' ? '🎉 Booking Confirmed by Partner!' : '✅ Guest Arrival Checked In';
       const notifMsg =
         status === 'CONFIRMED'
-          ? `Your booking for "${booking.venue?.name || 'Celebration'}" has been accepted and confirmed by ${booking.partner?.businessName || 'the partner'}. Ticket ID: ${booking.ticketId || booking.id}.`
-          : status === 'CHECKED_IN'
-          ? `Your arrival has been verified at "${booking.venue?.name || 'the venue'}". Check-in confirmed!`
-          : status === 'COMPLETED'
-          ? `Your celebration service with ${booking.partner?.businessName || 'the partner'} was successfully completed. Thank you for choosing HappyLokam!`
-          : `Your booking for "${booking.venue?.name || 'Celebration'}" was cancelled by the partner. Any eligible refund will be credited to your wallet.`;
+          ? `Your booking for "${booking.venue?.name || 'Celebration'}" has been confirmed by ${booking.partner?.businessName || 'the partner'}. Ticket ID: ${booking.ticketId || booking.id}.`
+          : `Your arrival has been verified at "${booking.venue?.name || 'the venue'}".`;
 
-      prisma.notification.create({
-        data: {
-          title: notifTitle,
-          message: notifMsg,
-          targetRole: 'USER',
-          type: 'BOOKING',
-        },
-      }).then(async (notif: any) => {
-        await prisma.userNotification.create({
-          data: { userId: booking.userId, notificationId: notif.id, isRead: false },
-        }).catch(() => {});
-      }).catch(() => {});
+      prisma.notification.create({ data: { title: notifTitle, message: notifMsg, targetRole: 'USER', type: 'BOOKING' } })
+        .then(async (notif) => {
+          await prisma.userNotification.create({ data: { userId: booking.userId, notificationId: notif.id, isRead: false } }).catch(() => {});
+        })
+        .catch(() => {});
     }
 
-    // Universal Admin Activity Alert
-    logAdminActivity(
-      'PARTNER_BOOKING_UPDATE',
-      `Partner Updated Booking: ${status}`,
-      `${booking.partner?.businessName || 'Partner'} marked reservation #${booking.ticketId || booking.id} for ${booking.user?.name || 'Customer'} as ${status}. Total: ₹${booking.totalAmount}`,
-      { bookingId: updated.id, partnerId: req.user!.id, status, totalAmount: booking.totalAmount },
-      status === 'CANCELLED' ? 'WARNING' : 'INFO'
-    ).catch(() => {});
+    const sanitized = { ...updated } as any;
+    delete sanitized.checkInOtp;
+    delete sanitized.completionOtp;
 
     return res.json({
       success: true,
       message: `Booking ${status.toLowerCase()} successfully.`,
-      data: updated,
+      data: sanitized,
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Update booking status error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to update booking status.' });
+    return sendSafeError(res, error, 'Failed to update booking status.');
+  }
+};
+
+// ==========================================
+// PARTNER PAYOUTS & WALLET LEDGER
+// ==========================================
+
+/**
+ * GET /api/v1/partners/payouts
+ */
+export const getPartnerPayouts = async (req: Request, res: Response) => {
+  try {
+    const partnerId = req.user!.id;
+    const [partner, payouts, transactions] = await Promise.all([
+      prisma.partner.findUnique({
+        where: { id: partnerId },
+        select: { id: true, walletBalance: true, bankAccount: true, bankIfsc: true, businessName: true },
+      }),
+      prisma.payout.findMany({
+        where: { partnerId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+      prisma.walletTransaction.findMany({
+        where: { partnerId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }).catch(() => []),
+    ]);
+
+    if (!partner) {
+      return res.status(404).json({ success: false, error: 'Partner not found.' });
+    }
+
+    const pendingPayoutTotal = payouts
+      .filter((p) => p.status === 'PENDING' || p.status === 'PROCESSING')
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const settledPayoutTotal = payouts
+      .filter((p) => p.status === 'PROCESSED')
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const totalCommissionPaid = payouts.reduce((sum, p) => sum + Number(p.commissionFee || 0), 0);
+
+    return res.json({
+      success: true,
+      data: {
+        walletBalance: partner.walletBalance || 0,
+        pendingPayoutTotal: roundCurrency(pendingPayoutTotal),
+        settledPayoutTotal: roundCurrency(settledPayoutTotal),
+        totalCommissionPaid: roundCurrency(totalCommissionPaid),
+        commissionPercent: PARTNER_COMMISSION_PERCENT,
+        bankAccount: partner.bankAccount ? `****${partner.bankAccount.slice(-4)}` : null,
+        bankIfsc: partner.bankIfsc || null,
+        payouts,
+        transactions,
+      },
+    });
+  } catch (error) {
+    return sendSafeError(res, error, 'Failed to load partner payout history.');
   }
 };
 
@@ -1402,38 +1878,49 @@ export const getPartnerDashboard = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Partner not found.' });
     }
 
-    // Aggregate stats
-    const [totalBookings, pendingBookings, completedBookings, cancelledBookings, totalServices, activeServices] = await Promise.all([
+    const [
+      totalBookings,
+      pendingBookings,
+      completedBookings,
+      cancelledBookings,
+      totalServicesCount,
+      activeServicesCount,
+      totalVenuesCount,
+      activeVenuesCount,
+    ] = await Promise.all([
       prisma.booking.count({ where: { partnerId } }),
       prisma.booking.count({ where: { partnerId, status: 'PENDING' } }),
       prisma.booking.count({ where: { partnerId, status: 'COMPLETED' } }),
       prisma.booking.count({ where: { partnerId, status: 'CANCELLED' } }),
       prisma.partnerService.count({ where: { partnerId } }),
       prisma.partnerService.count({ where: { partnerId, status: 'APPROVED', isActive: true } }),
+      prisma.venue.count({ where: { partnerId } }),
+      prisma.venue.count({ where: { partnerId, status: { in: ['Active', 'Approved'] } } }),
     ]);
 
-    // Revenue calculations
-    const revenueData = await prisma.booking.aggregate({
-      where: { partnerId, status: { in: ['CONFIRMED', 'COMPLETED'] } },
-      _sum: { totalAmount: true },
-    });
-
     const firstDayOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-    const monthlyRevenue = await prisma.booking.aggregate({
-      where: {
-        partnerId,
-        status: { in: ['CONFIRMED', 'COMPLETED'] },
-        createdAt: { gte: firstDayOfMonth },
-      },
-      _sum: { totalAmount: true },
-    });
+    const activeStatuses = ['CONFIRMED', 'CHECKED_IN', 'COMPLETED'];
 
-    const recentBookings = await prisma.booking.findMany({
-      where: { partnerId },
-      include: { user: { select: { name: true, phone: true } } },
-      orderBy: { createdAt: 'desc' },
-      take: 5,
-    });
+    const [revenueData, monthlyRevenue, pendingBalAgg, recentBookingsRaw] = await Promise.all([
+      prisma.booking.aggregate({
+        where: { partnerId, status: { in: activeStatuses } },
+        _sum: { totalAmount: true, baseAmount: true, balanceDue: true },
+      }),
+      prisma.booking.aggregate({
+        where: { partnerId, status: { in: activeStatuses }, createdAt: { gte: firstDayOfMonth } },
+        _sum: { totalAmount: true, baseAmount: true },
+      }),
+      prisma.booking.aggregate({
+        where: { partnerId, status: { in: ['CONFIRMED', 'CHECKED_IN'] }, balanceDue: { gt: 0 } },
+        _sum: { balanceDue: true },
+      }),
+      prisma.booking.findMany({
+        where: { partnerId },
+        include: { user: { select: { name: true } }, venue: { select: { name: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 8,
+      }),
+    ]);
 
     let sectionTotal = 0;
     let sectionPending = 0;
@@ -1444,55 +1931,67 @@ export const getPartnerDashboard = async (req: Request, res: Response) => {
     let recentSectionBookings: any[] = [];
 
     try {
-      if ((prisma as any).customSectionBooking) {
-        const [sTotal, sPending, sCompleted, sCancelled, sRev, sMonthRev, sRecent] = await Promise.all([
-          (prisma as any).customSectionBooking.count({ where: { partnerId } }),
-          (prisma as any).customSectionBooking.count({ where: { partnerId, status: 'PENDING' } }),
-          (prisma as any).customSectionBooking.count({ where: { partnerId, status: 'COMPLETED' } }),
-          (prisma as any).customSectionBooking.count({ where: { partnerId, status: 'CANCELLED' } }),
-          (prisma as any).customSectionBooking.aggregate({
-            where: { partnerId, status: { in: ['CONFIRMED', 'COMPLETED'] } },
-            _sum: { totalAmount: true },
-          }),
-          (prisma as any).customSectionBooking.aggregate({
-            where: {
-              partnerId,
-              status: { in: ['CONFIRMED', 'COMPLETED'] },
-              createdAt: { gte: firstDayOfMonth },
-            },
-            _sum: { totalAmount: true },
-          }),
-          (prisma as any).customSectionBooking.findMany({
-            where: { partnerId },
-            include: { item: { select: { title: true } } },
-            orderBy: { createdAt: 'desc' },
-            take: 5,
-          }),
-        ]);
+      const secWhere = { OR: [{ partnerId }, { item: { partnerId } }] };
+      const [sTotal, sPending, sCompleted, sCancelled, sRev, sMonthRev, sRecent] = await Promise.all([
+        prisma.customSectionBooking.count({ where: secWhere }),
+        prisma.customSectionBooking.count({ where: { ...secWhere, status: 'PENDING' } }),
+        prisma.customSectionBooking.count({ where: { ...secWhere, status: 'COMPLETED' } }),
+        prisma.customSectionBooking.count({ where: { ...secWhere, status: 'CANCELLED' } }),
+        prisma.customSectionBooking.aggregate({
+          where: { ...secWhere, status: { in: activeStatuses } },
+          _sum: { totalAmount: true },
+        }),
+        prisma.customSectionBooking.aggregate({
+          where: { ...secWhere, status: { in: activeStatuses }, createdAt: { gte: firstDayOfMonth } },
+          _sum: { totalAmount: true },
+        }),
+        prisma.customSectionBooking.findMany({
+          where: secWhere,
+          include: { item: { select: { title: true } } },
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+        }),
+      ]);
 
-        sectionTotal = sTotal;
-        sectionPending = sPending;
-        sectionCompleted = sCompleted;
-        sectionCancelled = sCancelled;
-        sectionRevenue = sRev._sum?.totalAmount || 0;
-        sectionMonthlyRevenue = sMonthRev._sum?.totalAmount || 0;
-        recentSectionBookings = sRecent.map((sb: any) => ({
-          id: sb.id,
-          ticketId: sb.ticketCode,
-          user: { name: sb.userName, phone: sb.userPhone },
-          serviceName: sb.item?.title || 'Celebration Booking',
-          totalAmount: sb.totalAmount,
-          status: sb.status,
-          createdAt: sb.createdAt,
-        }));
-      }
-    } catch (e) {
-      console.warn('Dashboard section aggregate warning:', e);
-    }
+      sectionTotal = sTotal;
+      sectionPending = sPending;
+      sectionCompleted = sCompleted;
+      sectionCancelled = sCancelled;
+      sectionRevenue = sRev._sum?.totalAmount || 0;
+      sectionMonthlyRevenue = sMonthRev._sum?.totalAmount || 0;
+      recentSectionBookings = sRecent.map((sb: any) => ({
+        id: sb.id,
+        ticketId: sb.ticketCode,
+        user: { name: sb.userName, phone: 'Protected (Admin View Only)' },
+        serviceName: sb.item?.title || 'Celebration Booking',
+        bookingOption: sb.bookingOption || 'DEFAULT',
+        paymentMode: sb.paymentMode || 'FULL',
+        balanceDue: sb.balanceDue || 0,
+        totalAmount: sb.totalAmount,
+        status: sb.status,
+        createdAt: sb.createdAt,
+      }));
+    } catch {}
 
-    const combinedRecentBookings = [...recentBookings, ...recentSectionBookings]
+    const sanitizedRecentBookings = recentBookingsRaw.map((b: any) => ({
+      id: b.id,
+      ticketId: b.ticketId || b.id,
+      date: b.date,
+      bookingDate: b.date,
+      user: { name: b.user?.name || 'Customer', phone: 'Protected (Admin View Only)' },
+      serviceName: b.venue?.name || 'Celebration Service',
+      bookingOption: b.bookingOption || 'DEFAULT',
+      paymentMode: b.paymentMode || 'FULL',
+      balanceDue: b.balanceDue || 0,
+      baseAmount: b.baseAmount,
+      totalAmount: b.totalAmount,
+      status: b.status,
+      createdAt: b.createdAt,
+    }));
+
+    const combinedRecentBookings = [...sanitizedRecentBookings, ...recentSectionBookings]
       .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, 5);
+      .slice(0, 6);
 
     return res.json({
       success: true,
@@ -1512,17 +2011,19 @@ export const getPartnerDashboard = async (req: Request, res: Response) => {
           pendingBookings: pendingBookings + sectionPending,
           completedBookings: completedBookings + sectionCompleted,
           cancelledBookings: cancelledBookings + sectionCancelled,
-          totalServices,
-          activeServices,
+          totalServices: totalServicesCount + totalVenuesCount,
+          activeServices: activeServicesCount + activeVenuesCount,
           totalRevenue: (revenueData._sum.totalAmount || 0) + sectionRevenue,
+          totalEventValue: (revenueData._sum.baseAmount || revenueData._sum.totalAmount || 0) + sectionRevenue,
+          pendingArrivalBalance: pendingBalAgg._sum.balanceDue || 0,
           monthlyRevenue: (monthlyRevenue._sum.totalAmount || 0) + sectionMonthlyRevenue,
         },
         recentBookings: combinedRecentBookings,
       },
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Dashboard error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to load dashboard.' });
+    return sendSafeError(res, error, 'Failed to load dashboard.');
   }
 };
 
@@ -1619,13 +2120,24 @@ export const getPartnerNotifications = async (req: Request, res: Response) => {
 export const markNotificationRead = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
+    const partnerId = req.user!.id;
+    if (id.startsWith('pub_')) {
+      const notifId = id.replace(/^pub_/, '');
+      const existing = await prisma.partnerNotification.findFirst({ where: { partnerId, notificationId: notifId } });
+      if (!existing) {
+        await prisma.partnerNotification.create({ data: { partnerId, notificationId: notifId, isRead: true } }).catch(() => {});
+      } else {
+        await prisma.partnerNotification.updateMany({ where: { partnerId, notificationId: notifId }, data: { isRead: true } });
+      }
+      return res.json({ success: true, message: 'Notification marked as read.' });
+    }
     await prisma.partnerNotification.updateMany({
-      where: { id, partnerId: req.user!.id },
+      where: { id, partnerId },
       data: { isRead: true },
     });
     return res.json({ success: true, message: 'Notification marked as read.' });
-  } catch (error: any) {
-    return res.status(500).json({ success: false, error: 'Failed to mark notification.' });
+  } catch (error) {
+    return sendSafeError(res, error, 'Failed to mark notification.');
   }
 };
 
@@ -1788,40 +2300,90 @@ export const adminSuspendPartner = async (req: Request, res: Response) => {
 
 /**
  * GET /api/v1/partners/admin/services
+ * Unified endpoint for Admin approvals: fetches all pending & reviewed Services AND Venues
  */
 export const getAllPartnerServicesAdmin = async (req: Request, res: Response) => {
   try {
     const { status, category, search } = req.query;
-    const where: any = {};
-    if (status && status !== 'ALL') where.status = String(status);
-    if (category && category !== 'ALL') where.category = String(category);
+    const serviceWhere: any = {};
+    const venueWhere: any = {};
+
+    if (status && status !== 'ALL') {
+      serviceWhere.status = String(status);
+      if (status === 'APPROVED') {
+        venueWhere.status = 'Active';
+      } else if (status === 'PENDING_REVIEW') {
+        venueWhere.status = 'PendingApproval';
+      } else if (status === 'REJECTED') {
+        venueWhere.status = 'Rejected';
+      } else {
+        venueWhere.status = String(status);
+      }
+    }
+
+    if (category && category !== 'ALL') {
+      serviceWhere.category = String(category);
+    }
+
     if (search) {
-      where.OR = [
+      serviceWhere.OR = [
         { name: { contains: String(search), mode: 'insensitive' } },
         { location: { contains: String(search), mode: 'insensitive' } },
         { city: { contains: String(search), mode: 'insensitive' } },
       ];
+      venueWhere.OR = [
+        { name: { contains: String(search), mode: 'insensitive' } },
+        { description: { contains: String(search), mode: 'insensitive' } },
+        { city: { contains: String(search), mode: 'insensitive' } },
+      ];
     }
 
-    const services = await prisma.partnerService.findMany({
-      where,
-      include: {
-        partner: {
-          select: {
-            id: true,
-            name: true,
-            businessName: true,
-            email: true,
-            phone: true,
-            location: true,
-            isVerified: true
-          }
-        }
-      },
-      orderBy: { createdAt: 'desc' }
-    });
+    const partnerSelect = {
+      id: true,
+      name: true,
+      businessName: true,
+      email: true,
+      phone: true,
+      location: true,
+      isVerified: true
+    };
 
-    return res.status(200).json({ success: true, count: services.length, data: services, services });
+    const [services, venues] = await Promise.all([
+      (!category || category !== 'VENUE') ? prisma.partnerService.findMany({
+        where: serviceWhere,
+        include: { partner: { select: partnerSelect } },
+        orderBy: { createdAt: 'desc' }
+      }) : Promise.resolve([]),
+      (!category || category === 'VENUE' || category === 'ALL') ? prisma.venue.findMany({
+        where: venueWhere,
+        include: { partner: { select: partnerSelect } },
+        orderBy: { createdAt: 'desc' }
+      }) : Promise.resolve([])
+    ]);
+
+    const normalizedVenues = venues.map((v: any) => ({
+      id: v.id,
+      partnerId: v.partnerId,
+      name: v.name,
+      description: v.description || '',
+      category: 'VENUE',
+      pricing: v.price || 0,
+      pricingUnit: 'PER_EVENT',
+      capacity: v.maxGuests || 1000,
+      images: Array.isArray(v.images) ? v.images : [],
+      location: v.city || 'Patna',
+      city: v.city || 'Patna',
+      status: v.status === 'Active' ? 'APPROVED' : (v.status === 'PendingApproval' ? 'PENDING_REVIEW' : (v.status === 'Rejected' ? 'REJECTED' : v.status)),
+      createdAt: v.createdAt,
+      partner: v.partner,
+      type: 'VENUE'
+    }));
+
+    const combined = [...services, ...normalizedVenues].sort(
+      (a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+
+    return res.status(200).json({ success: true, count: combined.length, data: combined, services: combined });
   } catch (error: any) {
     console.error('Error fetching admin partner services:', error);
     return res.status(500).json({ success: false, error: 'Failed to fetch partner services.' });
@@ -1830,6 +2392,7 @@ export const getAllPartnerServicesAdmin = async (req: Request, res: Response) =>
 
 /**
  * PUT /api/v1/partners/admin/services/:id/review
+ * Unified review handler for both Partner Services and Venues
  */
 export const adminReviewService = async (req: Request, res: Response) => {
   try {
@@ -1839,42 +2402,94 @@ export const adminReviewService = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Status must be APPROVED or REJECTED.' });
     }
 
-    const service = await prisma.partnerService.update({
-      where: { id },
-      data: { status, adminRemarks: remarks || null },
-      include: { partner: true },
-    });
+    // 1. Try finding and updating PartnerService
+    const existingService = await prisma.partnerService.findUnique({ where: { id }, include: { partner: true } });
+    if (existingService) {
+      const service = await prisma.partnerService.update({
+        where: { id },
+        data: { 
+          status, 
+          isActive: status === 'APPROVED',
+          adminRemarks: remarks || null 
+        },
+        include: { partner: true },
+      });
 
-    try {
-      const notif = await prisma.notification.create({
-        data: {
-          title: status === 'APPROVED' ? 'Service Approved!' : 'Service Needs Revision',
-          message: `Your service "${service.name}" has been ${status.toLowerCase()} by HappyLokam Support.${remarks ? ` Feedback: ${remarks}` : ''}`,
-          targetRole: 'PARTNER',
-          type: 'IN_APP',
-        },
-      });
-      await prisma.partnerNotification.create({
-        data: {
-          partnerId: service.partnerId,
-          notificationId: notif.id,
-        },
-      });
-    } catch (notifErr) {
-      console.error('Failed to notify partner of service review:', notifErr);
+      try {
+        const notif = await prisma.notification.create({
+          data: {
+            title: status === 'APPROVED' ? 'Service Approved!' : 'Service Needs Revision',
+            message: `Your service "${service.name}" has been ${status.toLowerCase()} by HappyLokam Support.${remarks ? ` Feedback: ${remarks}` : ''}`,
+            targetRole: 'PARTNER',
+            type: 'IN_APP',
+          },
+        });
+        await prisma.partnerNotification.create({
+          data: {
+            partnerId: service.partnerId,
+            notificationId: notif.id,
+          },
+        });
+      } catch (notifErr) {
+        console.error('Failed to notify partner of service review:', notifErr);
+      }
+
+      logAdminActivity(
+        'SERVICE_REVIEW',
+        `Service ${status}: ${service.name}`,
+        `Admin reviewed service "${service.name}" for partner ${service.partner?.businessName || service.partnerId} -> ${status}`,
+        { serviceId: service.id, partnerId: service.partnerId, status, remarks },
+        status === 'APPROVED' ? 'SUCCESS' : 'WARNING'
+      ).catch(() => {});
+
+      return res.json({ success: true, message: `Service ${status.toLowerCase()}.`, data: service });
     }
 
-    logAdminActivity(
-      'SERVICE_REVIEW',
-      `Service ${status}: ${service.name}`,
-      `Admin reviewed service "${service.name}" for partner ${service.partner?.businessName || service.partnerId} -> ${status}`,
-      { serviceId: service.id, partnerId: service.partnerId, status, remarks },
-      status === 'APPROVED' ? 'SUCCESS' : 'WARNING'
-    ).catch(() => {});
+    // 2. Try finding and updating Venue
+    const existingVenue = await prisma.venue.findUnique({ where: { id }, include: { partner: true } });
+    if (existingVenue) {
+      const venueStatus = status === 'APPROVED' ? 'Active' : 'Rejected';
+      const venue = await prisma.venue.update({
+        where: { id },
+        data: { status: venueStatus },
+        include: { partner: true },
+      });
 
-    return res.json({ success: true, message: `Service ${status.toLowerCase()}.`, data: service });
+      try {
+        const notif = await prisma.notification.create({
+          data: {
+            title: status === 'APPROVED' ? 'Venue Approved!' : 'Venue Needs Revision',
+            message: `Your venue "${venue.name}" has been ${status.toLowerCase()} by HappyLokam Support.${remarks ? ` Feedback: ${remarks}` : ''}`,
+            targetRole: 'PARTNER',
+            type: 'IN_APP',
+          },
+        });
+        if (venue.partnerId) {
+          await prisma.partnerNotification.create({
+            data: {
+              partnerId: venue.partnerId,
+              notificationId: notif.id,
+            },
+          });
+        }
+      } catch (notifErr) {
+        console.error('Failed to notify partner of venue review:', notifErr);
+      }
+
+      logAdminActivity(
+        'VENUE_REVIEW',
+        `Venue ${status}: ${venue.name}`,
+        `Admin reviewed venue "${venue.name}" for partner ${venue.partner?.businessName || venue.partnerId} -> ${status}`,
+        { venueId: venue.id, partnerId: venue.partnerId, status, remarks },
+        status === 'APPROVED' ? 'SUCCESS' : 'WARNING'
+      ).catch(() => {});
+
+      return res.json({ success: true, message: `Venue ${status.toLowerCase()}.`, data: venue });
+    }
+
+    return res.status(404).json({ success: false, error: 'Listing not found.' });
   } catch (error: any) {
-    return res.status(500).json({ success: false, error: 'Failed to review service.' });
+    return res.status(500).json({ success: false, error: 'Failed to review listing.' });
   }
 };
 
@@ -1932,19 +2547,27 @@ export const payServerCharge = async (req: Request, res: Response) => {
         receipt,
         notes: {
           partnerId: partner.id,
+          subscriptionForPartnerId: partner.id,
           hlpId: partner.hlpId,
           purpose: 'HappyLokam Partner ₹99 Cloud Server & Listing Activation',
         },
       });
     } catch (err: any) {
       console.warn('Razorpay server charge order creation fallback:', err.message);
-      order = {
-        id: `order_srv_${Date.now()}`,
-        amount: amountInPaise,
-        currency: 'INR',
-        receipt,
-        status: 'created',
-      };
+      if (process.env.NODE_ENV === 'test' && process.env.ALLOW_MOCK_PAYMENT === 'true') {
+        order = {
+          id: `order_srv_mock_${Date.now()}`,
+          amount: amountInPaise,
+          currency: 'INR',
+          receipt,
+          status: 'created',
+        };
+      } else {
+        return res.status(502).json({
+          success: false,
+          error: 'Could not initialize ₹99 payment order with Razorpay. Please try again.',
+        });
+      }
     }
 
     return res.status(200).json({
@@ -1965,13 +2588,13 @@ export const payServerCharge = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('Error creating server charge order:', error);
-    return res.status(500).json({ success: false, error: error.message || 'Payment order creation failed' });
+    return sendSafeError(res, error, 'Payment order creation failed.');
   }
 };
 
 /**
  * POST /api/v1/partners/verify-server-charge
- * Verifies ₹99 Razorpay signature, updates partner subscriptionStatus to ACTIVE and sends real notification
+ * Verifies ₹99 Razorpay signature + capture status, prevents replay, activates monthly subscription.
  */
 export const verifyServerCharge = async (req: Request, res: Response) => {
   try {
@@ -1982,19 +2605,59 @@ export const verifyServerCharge = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Missing payment signature verification details' });
     }
 
+    const isMockTest = process.env.NODE_ENV === 'test' && process.env.ALLOW_MOCK_PAYMENT === 'true';
     const isValid = verifyPaymentSignature(razorpay_order_id, razorpay_payment_id, razorpay_signature || '');
-    if (!isValid && process.env.NODE_ENV === 'production') {
+    if (!isValid && !isMockTest) {
       return res.status(400).json({ success: false, error: 'Invalid payment signature. Transaction rejected.' });
+    }
+
+    const plan = await prisma.subscriptionPlan.findFirst({
+      where: { OR: [{ name: 'Partner Monthly Subscription' }, { billingInterval: 'MONTHLY' }] },
+    }).catch(() => null);
+    const expectedAmount = plan?.amount || 99.0;
+
+    let verifiedAmount = expectedAmount;
+    if (!isMockTest) {
+      try {
+        const rzpPayment: any = await razorpayClient.payments.fetch(razorpay_payment_id);
+        if (rzpPayment.order_id && rzpPayment.order_id !== razorpay_order_id) {
+          return res.status(400).json({ success: false, error: 'Payment does not match order ID.' });
+        }
+        if (rzpPayment.status !== 'captured') {
+          return res.status(400).json({ success: false, error: `Payment is ${rzpPayment.status}, not captured.` });
+        }
+        verifiedAmount = toRupees(rzpPayment.amount);
+        if (Math.abs(verifiedAmount - expectedAmount) > 1) {
+          return res.status(400).json({ success: false, error: `Payment amount ₹${verifiedAmount} does not match ₹${expectedAmount}.` });
+        }
+      } catch (fetchErr: any) {
+        return res.status(400).json({ success: false, error: 'Unable to verify ₹99 payment with Razorpay gateway.' });
+      }
+    }
+
+    const existingSub = await prisma.partnerSubscription.findFirst({
+      where: { razorpayPaymentId: razorpay_payment_id, status: 'ACTIVE' },
+    });
+    if (existingSub) {
+      return res.status(400).json({ success: false, error: 'This subscription payment has already been processed.' });
+    }
+
+    const partner = await prisma.partner.findUnique({ where: { id: partnerId }, select: { status: true } });
+    if (!partner) {
+      return res.status(404).json({ success: false, error: 'Partner account not found.' });
+    }
+    if (partner.status === 'REJECTED' || partner.status === 'SUSPENDED') {
+      return res.status(403).json({ success: false, error: 'Rejected or suspended accounts cannot activate subscription.' });
     }
 
     const oneMonthFromNow = new Date();
     oneMonthFromNow.setDate(oneMonthFromNow.getDate() + 30);
 
-    // 1. Create or update PartnerSubscription record
     const subscription = await prisma.partnerSubscription.create({
       data: {
         partnerId,
-        amount: 99.00,
+        planId: plan?.id || null,
+        amount: verifiedAmount,
         razorpayOrderId: razorpay_order_id,
         razorpayPaymentId: razorpay_payment_id,
         status: 'ACTIVE',
@@ -2003,22 +2666,18 @@ export const verifyServerCharge = async (req: Request, res: Response) => {
       },
     });
 
-    // 2. Update Partner subscription status and verify
     const updatedPartner = await prisma.partner.update({
       where: { id: partnerId },
       data: {
         subscriptionStatus: 'ACTIVE',
         subscriptionEnd: oneMonthFromNow,
-        status: 'VERIFIED',
-        isVerified: true,
       },
     });
 
-    // 3. Send celebratory in-app notification
     const notif = await prisma.notification.create({
       data: {
         title: '⚡ Server Charge & Monthly Listing Activated!',
-        message: `Your ₹99/Month Cloud Server Activation is confirmed! Your business ${updatedPartner.businessName} is now active and ready for live bookings.`,
+        message: `Your ₹${verifiedAmount}/Month Cloud Server Activation is confirmed for ${updatedPartner.businessName}!`,
         targetRole: 'PARTNER',
         type: 'IN_APP',
       },
@@ -2029,11 +2688,11 @@ export const verifyServerCharge = async (req: Request, res: Response) => {
         partnerId,
         notificationId: notif.id,
       },
-    });
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
-      message: '₹99 Monthly Server Charge verified and Partner Account Activated!',
+      message: '₹99 Monthly Server Charge verified and Subscription Activated!',
       data: {
         subscriptionId: subscription.id,
         subscriptionStatus: updatedPartner.subscriptionStatus,
@@ -2044,7 +2703,7 @@ export const verifyServerCharge = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('Error verifying server charge:', error);
-    return res.status(500).json({ success: false, error: error.message || 'Payment verification failed' });
+    return sendSafeError(res, error, 'Subscription payment verification failed.');
   }
 };
 
