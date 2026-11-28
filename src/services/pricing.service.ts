@@ -280,11 +280,11 @@ export function calculateEntityQuote(
     if (totalPlates > 0 && plateRate > 0) {
       bookingOption = 'PER_PLATE';
       hallSubtotal = roundCurrency(hallRate * days);
-      platesSubtotal = roundCurrency(plateRate * totalPlates);
+      platesSubtotal = roundCurrency(plateRate * totalPlates * days);
       coreSubtotal = roundCurrency(hallSubtotal + platesSubtotal);
     } else if (requestedGuests > 0 && guestRate > 0) {
       hallSubtotal = roundCurrency(hallRate * days);
-      coreSubtotal = roundCurrency(hallSubtotal + guestRate * requestedGuests);
+      coreSubtotal = roundCurrency(hallSubtotal + guestRate * requestedGuests * days);
     } else if (requestedGuests > 1 && pricingUnit.includes('PERSON')) {
       coreSubtotal = roundCurrency(itemPrice * requestedGuests * days);
     } else if (days > 1 && (pricingUnit.includes('DAY') || entity?.itemType !== 'TICKET')) {
@@ -396,7 +396,7 @@ export function calculateEntityQuote(
     }
     const vegCost = toPaise(vegRate) * finalVegPlates;
     const nonVegCost = toPaise(nonVegRate) * finalNonVegPlates;
-    platesSubtotal = toRupees(vegCost + nonVegCost);
+    platesSubtotal = toRupees((vegCost + nonVegCost) * days);
     hallSubtotal = isVenueEntity && !hallIncludedWithPlates ? roundCurrency(rawHallRate * days) : 0;
   } else if (verifiedPackage) {
     hallSubtotal = roundCurrency(verifiedPackage.price * days);
