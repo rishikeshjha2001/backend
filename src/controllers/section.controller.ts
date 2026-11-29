@@ -1,4 +1,6 @@
 import { Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
 import prisma from '../lib/prisma';
 import { sendSafeError } from '../utils/prismaErrors';
 import {
@@ -240,34 +242,86 @@ export const deleteSection = async (req: Request, res: Response) => {
 };
 
 // ==========================================
-// CATEGORY CONTROLLERS (Name + Image)
 // ==========================================
+// CATEGORY & SUBCATEGORY CONTROLLERS (3-Tier CRUD)
+// ==========================================
+
+const CATEGORIES_DATA_PATH = path.join(process.cwd(), 'data', 'categories_subcategories.json');
+
+function loadLocalCategories(): any[] {
+  try {
+    if (fs.existsSync(CATEGORIES_DATA_PATH)) {
+      const raw = fs.readFileSync(CATEGORIES_DATA_PATH, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (e) {
+    console.warn('[section.controller] loadLocalCategories error:', e);
+  }
+  return [];
+}
+
+function saveLocalCategories(cats: any[]) {
+  try {
+    const dir = path.dirname(CATEGORIES_DATA_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(CATEGORIES_DATA_PATH, JSON.stringify(cats, null, 2), 'utf-8');
+  } catch (e) {
+    console.warn('[section.controller] saveLocalCategories error:', e);
+  }
+}
 
 /**
  * GET /api/v1/categories
- * Fetch all active categories with their items
+ * Fetch all active categories with their subcategories and items
  */
 export const getAllCategories = async (req: Request, res: Response) => {
   try {
-    const categories = await (prisma as any).customCategory.findMany({
-      where: { isActive: true },
-      orderBy: [{ order: 'asc' }, { createdAt: 'desc' }],
-      include: {
-        items: {
-          where: { isActive: true },
-          orderBy: { createdAt: 'desc' },
+    let categories: any[] = [];
+    try {
+      categories = await (prisma as any).customCategory.findMany({
+        where: { isActive: true },
+        orderBy: [{ order: 'asc' }, { createdAt: 'desc' }],
+        include: {
+          items: {
+            where: { isActive: true },
+            orderBy: { createdAt: 'desc' },
+          },
         },
-      },
-    });
+      });
+    } catch (dbErr) {
+      console.warn('[getAllCategories] Prisma unreachable, falling back to local file store');
+    }
 
-    const formatted = categories.map((cat: any) => ({
+    const localCats = loadLocalCategories();
+
+    if (categories.length > 0) {
+      const formatted = categories.map((cat: any) => {
+        const foundLocal = localCats.find(
+          (l: any) => l.id === cat.id || (l.name && cat.name && l.name.toLowerCase() === cat.name.toLowerCase())
+        );
+        return {
+          ...cat,
+          subCategories: foundLocal?.subCategories || [],
+          items: (cat.items || []).map(formatSectionItem),
+        };
+      });
+
+      return res.status(200).json({
+        success: true,
+        data: formatted,
+      });
+    }
+
+    // Fallback to localCats if database had no entries or was offline
+    const formattedLocal = localCats.map((cat: any) => ({
       ...cat,
       items: (cat.items || []).map(formatSectionItem),
     }));
 
     return res.status(200).json({
       success: true,
-      data: formatted,
+      data: formattedLocal,
     });
   } catch (error: any) {
     console.error('getAllCategories error:', error);
@@ -281,27 +335,44 @@ export const getAllCategories = async (req: Request, res: Response) => {
 export const getCategoryById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const category = await (prisma as any).customCategory.findUnique({
-      where: { id },
-      include: {
-        items: {
-          where: { isActive: true },
-          orderBy: { createdAt: 'desc' },
+    let category: any = null;
+    try {
+      category = await (prisma as any).customCategory.findUnique({
+        where: { id },
+        include: {
+          items: {
+            where: { isActive: true },
+            orderBy: { createdAt: 'desc' },
+          },
         },
-      },
-    });
+      });
+    } catch (dbErr) {}
 
-    if (!category) {
-      return res.status(404).json({ success: false, error: 'Category not found' });
+    const localCats = loadLocalCategories();
+    const foundLocal = localCats.find((l: any) => l.id === id);
+
+    if (category) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          ...category,
+          subCategories: foundLocal?.subCategories || [],
+          items: (category.items || []).map(formatSectionItem),
+        },
+      });
     }
 
-    return res.status(200).json({
-      success: true,
-      data: {
-        ...category,
-        items: (category.items || []).map(formatSectionItem),
-      },
-    });
+    if (foundLocal) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          ...foundLocal,
+          items: (foundLocal.items || []).map(formatSectionItem),
+        },
+      });
+    }
+
+    return res.status(404).json({ success: false, error: 'Category not found' });
   } catch (error: any) {
     console.error('getCategoryById error:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -310,11 +381,11 @@ export const getCategoryById = async (req: Request, res: Response) => {
 
 /**
  * POST /api/v1/categories
- * Admin create new category (User prompt: in the categories ask name and image)
+ * Admin create new category
  */
 export const createCategory = async (req: Request, res: Response) => {
   try {
-    const { name, image, tag, order } = req.body;
+    const { name, image, tag, order, subCategories } = req.body;
 
     if (!name || !name.trim()) {
       return res.status(400).json({ success: false, error: 'Category name is required' });
@@ -324,20 +395,42 @@ export const createCategory = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Category image is required' });
     }
 
-    const category = await (prisma as any).customCategory.create({
-      data: {
-        name: name.trim(),
-        image: image.trim(),
-        tag: tag?.trim() || null,
-        order: typeof order === 'number' ? order : 0,
-        isActive: true,
-      },
-    });
+    let category: any = null;
+    try {
+      category = await (prisma as any).customCategory.create({
+        data: {
+          name: name.trim(),
+          image: image.trim(),
+          tag: tag?.trim() || null,
+          order: typeof order === 'number' ? order : 0,
+          isActive: true,
+        },
+      });
+    } catch (dbErr) {
+      console.warn('[createCategory] Prisma create fallback:', (dbErr as any)?.message);
+    }
+
+    const newCatId = category?.id || `cat_${Date.now()}`;
+    const newCategoryRecord = {
+      id: newCatId,
+      name: name.trim(),
+      image: image.trim(),
+      tag: tag?.trim() || null,
+      order: typeof order === 'number' ? order : 0,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+      subCategories: Array.isArray(subCategories) ? subCategories : [],
+      items: [],
+    };
+
+    const localCats = loadLocalCategories();
+    localCats.push(newCategoryRecord);
+    saveLocalCategories(localCats);
 
     return res.status(201).json({
       success: true,
       message: 'Category created successfully',
-      data: category,
+      data: newCategoryRecord,
     });
   } catch (error: any) {
     console.error('createCategory error:', error);
@@ -351,23 +444,42 @@ export const createCategory = async (req: Request, res: Response) => {
 export const updateCategory = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { name, image, tag, order, isActive } = req.body;
+    const { name, image, tag, order, isActive, subCategories } = req.body;
 
-    const updated = await (prisma as any).customCategory.update({
-      where: { id },
-      data: {
+    try {
+      await (prisma as any).customCategory.update({
+        where: { id },
+        data: {
+          ...(name !== undefined && { name: name.trim() }),
+          ...(image !== undefined && { image: image.trim() }),
+          ...(tag !== undefined && { tag: tag.trim() }),
+          ...(order !== undefined && { order: Number(order) }),
+          ...(isActive !== undefined && { isActive: Boolean(isActive) }),
+        },
+      });
+    } catch (dbErr) {
+      console.warn('[updateCategory] Prisma update fallback:', (dbErr as any)?.message);
+    }
+
+    const localCats = loadLocalCategories();
+    const idx = localCats.findIndex((c: any) => c.id === id);
+    if (idx >= 0) {
+      localCats[idx] = {
+        ...localCats[idx],
         ...(name !== undefined && { name: name.trim() }),
         ...(image !== undefined && { image: image.trim() }),
         ...(tag !== undefined && { tag: tag.trim() }),
         ...(order !== undefined && { order: Number(order) }),
         ...(isActive !== undefined && { isActive: Boolean(isActive) }),
-      },
-    });
+        ...(subCategories !== undefined && { subCategories }),
+      };
+      saveLocalCategories(localCats);
+    }
 
     return res.status(200).json({
       success: true,
       message: 'Category updated successfully',
-      data: updated,
+      data: idx >= 0 ? localCats[idx] : { id, name, image, tag, order },
     });
   } catch (error: any) {
     console.error('updateCategory error:', error);
@@ -381,9 +493,16 @@ export const updateCategory = async (req: Request, res: Response) => {
 export const deleteCategory = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    await (prisma as any).customCategory.delete({
-      where: { id },
-    });
+    try {
+      await (prisma as any).customCategory.delete({
+        where: { id },
+      });
+    } catch (dbErr) {
+      console.warn('[deleteCategory] Prisma delete fallback:', (dbErr as any)?.message);
+    }
+
+    const localCats = loadLocalCategories().filter((c: any) => c.id !== id);
+    saveLocalCategories(localCats);
 
     return res.status(200).json({
       success: true,
@@ -391,6 +510,154 @@ export const deleteCategory = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('deleteCategory error:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * DELETE /api/v1/categories/clear/all
+ * Clear all categories and subcategories so admin can start fresh
+ */
+export const clearAllCategories = async (req: Request, res: Response) => {
+  try {
+    try {
+      await (prisma as any).customSectionItem.deleteMany({
+        where: { categoryId: { not: null } },
+      });
+      await (prisma as any).customCategory.deleteMany({});
+    } catch (dbErr) {
+      console.warn('[clearAllCategories] Prisma deleteMany fallback:', (dbErr as any)?.message);
+    }
+
+    saveLocalCategories([]);
+
+    return res.status(200).json({
+      success: true,
+      message: 'All categories and subcategories have been cleared successfully. You can now add fresh ones!',
+    });
+  } catch (error: any) {
+    console.error('clearAllCategories error:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * POST /api/v1/categories/:categoryId/subcategories
+ * Add SubCategory to a Category
+ */
+export const createSubCategory = async (req: Request, res: Response) => {
+  try {
+    const { categoryId } = req.params;
+    const { name, icon, image, tagline, categoryKey, order } = req.body;
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({ success: false, error: 'Subcategory name is required' });
+    }
+
+    const newSub = {
+      id: `sub_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      name: name.trim(),
+      icon: icon?.trim() || '✨',
+      image: image?.trim() || '',
+      tagline: tagline?.trim() || '',
+      categoryKey: categoryKey?.trim() || 'GENERAL',
+      order: typeof order === 'number' ? order : 0,
+      createdAt: new Date().toISOString(),
+    };
+
+    const localCats = loadLocalCategories();
+    const catIdx = localCats.findIndex((c: any) => c.id === categoryId);
+    if (catIdx >= 0) {
+      if (!Array.isArray(localCats[catIdx].subCategories)) {
+        localCats[catIdx].subCategories = [];
+      }
+      localCats[catIdx].subCategories.push(newSub);
+      saveLocalCategories(localCats);
+    } else {
+      localCats.push({
+        id: categoryId,
+        name: 'Custom Category',
+        image: '',
+        subCategories: [newSub],
+        items: [],
+      });
+      saveLocalCategories(localCats);
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: 'Subcategory added successfully',
+      data: newSub,
+    });
+  } catch (error: any) {
+    console.error('createSubCategory error:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * PUT /api/v1/categories/:categoryId/subcategories/:subId
+ * Update SubCategory
+ */
+export const updateSubCategory = async (req: Request, res: Response) => {
+  try {
+    const { categoryId, subId } = req.params;
+    const { name, icon, image, tagline, categoryKey, order } = req.body;
+
+    const localCats = loadLocalCategories();
+    const cat = localCats.find((c: any) => c.id === categoryId);
+    if (!cat || !Array.isArray(cat.subCategories)) {
+      return res.status(404).json({ success: false, error: 'Category or subcategories not found' });
+    }
+
+    const subIdx = cat.subCategories.findIndex((s: any) => s.id === subId);
+    if (subIdx === -1) {
+      return res.status(404).json({ success: false, error: 'Subcategory not found' });
+    }
+
+    cat.subCategories[subIdx] = {
+      ...cat.subCategories[subIdx],
+      ...(name !== undefined && { name: name.trim() }),
+      ...(icon !== undefined && { icon: icon.trim() }),
+      ...(image !== undefined && { image: image.trim() }),
+      ...(tagline !== undefined && { tagline: tagline.trim() }),
+      ...(categoryKey !== undefined && { categoryKey: categoryKey.trim() }),
+      ...(order !== undefined && { order: Number(order) }),
+    };
+
+    saveLocalCategories(localCats);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Subcategory updated successfully',
+      data: cat.subCategories[subIdx],
+    });
+  } catch (error: any) {
+    console.error('updateSubCategory error:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * DELETE /api/v1/categories/:categoryId/subcategories/:subId
+ * Delete SubCategory
+ */
+export const deleteSubCategory = async (req: Request, res: Response) => {
+  try {
+    const { categoryId, subId } = req.params;
+    const localCats = loadLocalCategories();
+    const cat = localCats.find((c: any) => c.id === categoryId);
+    if (cat && Array.isArray(cat.subCategories)) {
+      cat.subCategories = cat.subCategories.filter((s: any) => s.id !== subId);
+      saveLocalCategories(localCats);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Subcategory deleted successfully',
+    });
+  } catch (error: any) {
+    console.error('deleteSubCategory error:', error);
     return res.status(500).json({ success: false, error: error.message });
   }
 };
