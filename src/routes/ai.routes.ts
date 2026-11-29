@@ -1,8 +1,20 @@
 import { Router } from 'express';
-import { chatWithAi } from '../controllers/ai.controller';
+import {
+  chatWithSarah,
+  searchListingsNLP,
+  getQuickPrompts,
+} from '../controllers/ai.controller';
 
 const router = Router();
 
-router.post('/chat', chatWithAi);
+// Sarah AI Concierge Chat
+router.post('/chat', chatWithSarah);
+
+// Natural Language Celebration Search (both POST and GET supported)
+router.post('/nlp-search', searchListingsNLP);
+router.get('/nlp-search', searchListingsNLP);
+
+// Sarah AI Quick Prompts
+router.get('/quick-prompts', getQuickPrompts);
 
 export default router;
